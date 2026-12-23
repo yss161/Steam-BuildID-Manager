@@ -45,6 +45,7 @@
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
 
@@ -52,26 +53,38 @@
             <Button x:Name="CheckButton" Grid.Column="1" Content="检测 BuildID 更新"
                     Style="{StaticResource AccentButtonStyle}" Click="Check_Click"/>
             <Button x:Name="UpdateAllButton" Grid.Column="2" Content="一键更新全部" Click="UpdateAll_Click"/>
-            <Button x:Name="AddButton" Grid.Column="3" Content="新建配置" Click="Add_Click"/>
-            <Button x:Name="InfoButton" Grid.Column="4" Content="获取游戏信息" Click="GameInfo_Click"
+            <Button x:Name="AddButton" Grid.Column="3" Content="添加游戏" Click="Add_Click"
+                    ToolTipService.ToolTip="按游戏名 / AppID / 商店链接查找并创建 Steam 配置"/>
+            <Button x:Name="CleanupButton" Grid.Column="4" Content="清理下载残留" Click="Cleanup_Click"
+                    ToolTipService.ToolTip="清理 steamapps\downloading 与 steamapps\temp 中残留的下载文件，并可复位 ACF 下载状态"/>
+            <Button x:Name="InfoButton" Grid.Column="5" Content="获取游戏信息" Click="GameInfo_Click"
                     ToolTipService.ToolTip="按 AppID 读取显示名称、安装目录名、BuildID、主 DepotID 和主 Manifest"/>
-            <Button x:Name="SettingsButton" Grid.Column="5" Content="设置" Click="Settings_Click"/>
-            <StackPanel Grid.Column="6" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <Button x:Name="SettingsButton" Grid.Column="6" Content="设置" Click="Settings_Click"/>
+            <StackPanel Grid.Column="7" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                 <ProgressRing x:Name="BusyRing" Width="18" Height="18" IsActive="False"/>
                 <TextBlock x:Name="BusyText" FontSize="12" VerticalAlignment="Center"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
             </StackPanel>
-            <TextBlock x:Name="SummaryText" Grid.Column="7" HorizontalAlignment="Right"
+            <TextBlock x:Name="SummaryText" Grid.Column="8" HorizontalAlignment="Right"
                        VerticalAlignment="Center" FontSize="13"
                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
         </Grid>
 
-        <Grid Grid.Row="3">
+        <Grid Grid.Row="3" ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
             <ToggleSwitch x:Name="ShowAllToggle"
                           OnContent="显示全部 Steam 游戏"
                           OffContent="仅显示占位配置"
                           Toggled="ShowAll_Toggled"
                           ToolTipService.ToolTip="占位配置的 SizeOnDisk 为 0。关闭时只列出本工具可安全维护的配置。"/>
+            <ToggleSwitch x:Name="AutoRestartToggle" Grid.Column="1"
+                          OnContent="写入后自动重启 Steam"
+                          OffContent="写入后不自动重启 Steam"
+                          Toggled="AutoRestart_Toggled"
+                          ToolTipService.ToolTip="开启后，更新 / 重建 / 添加 / 删除 / 清理写入配置后会自动启动 Steam 使配置生效；Steam 原本在运行时也会在写入前先退出它。"/>
         </Grid>
 
         <Border Grid.Row="4"
@@ -98,7 +111,7 @@
                     <TextBlock Grid.Column="2" Text="当前 BuildID" FontWeight="SemiBold" FontSize="12"/>
                     <TextBlock Grid.Column="3" Text="最新 BuildID" FontWeight="SemiBold" FontSize="12"/>
                     <TextBlock Grid.Column="4" Text="状态" FontWeight="SemiBold" FontSize="12"/>
-                    <TextBlock Grid.Column="5" Text="操作" FontWeight="SemiBold" FontSize="12" MinWidth="144"/>
+                    <TextBlock Grid.Column="5" Text="操作" FontWeight="SemiBold" FontSize="12" MinWidth="352"/>
                 </Grid>
 
                 <ListView x:Name="ManifestList"
@@ -145,9 +158,17 @@
 
                                 <StackPanel Grid.Column="5" Orientation="Horizontal" Spacing="6"
                                             VerticalAlignment="Center">
-                                    <Button Content="更新" MinWidth="64" Click="UpdateRow_Click"
+                                    <Button Content="更新" MinWidth="60" Click="UpdateRow_Click"
                                             IsEnabled="{Binding CanUpdate}"/>
-                                    <Button Content="重建" MinWidth="64" Click="RebuildRow_Click"/>
+                                    <Button Content="重建" MinWidth="60" Click="RebuildRow_Click"/>
+                                    <Button Content="清理" MinWidth="60" Click="CleanupRow_Click"
+                                            Visibility="{Binding CleanupVisibility}"
+                                            ToolTipService.ToolTip="该配置存在下载残留或异常下载状态，点击清理"/>
+                                    <Button Content="打开位置" MinWidth="80" Click="OpenLocationRow_Click"
+                                            ToolTipService.ToolTip="在文件资源管理器中定位该配置的 appmanifest_*.acf 文件"/>
+                                    <Button Content="删除" MinWidth="60" Click="DeleteRow_Click"
+                                            Foreground="#C42B1C"
+                                            ToolTipService.ToolTip="删除该配置对应的 appmanifest_*.acf（可选择是否备份）"/>
                                 </StackPanel>
                             </Grid>
                         </DataTemplate>
@@ -162,11 +183,11 @@
                     <TextBlock x:Name="EmptyStateTitle" Text="没有找到可管理的 Steam 配置"
                                FontSize="16" FontWeight="SemiBold" HorizontalAlignment="Center"/>
                     <TextBlock x:Name="EmptyStateMessage"
-                               Text="请确认 Steam 库路径，或点击“新建配置”创建一个占位配置。"
+                               Text="请确认 Steam 库路径，或点击“添加游戏”创建一个占位配置。"
                                TextWrapping="Wrap" MaxWidth="420" TextAlignment="Center"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                     <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
-                        <Button Content="新建配置" Style="{StaticResource AccentButtonStyle}" Click="Add_Click"/>
+                        <Button Content="添加游戏" Style="{StaticResource AccentButtonStyle}" Click="Add_Click"/>
                         <Button Content="打开设置" Click="Settings_Click"/>
                     </StackPanel>
                 </StackPanel>

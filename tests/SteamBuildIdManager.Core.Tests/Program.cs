@@ -1037,6 +1037,481 @@ finally
     try { if (Directory.Exists(bundleRoot)) Directory.Delete(bundleRoot, recursive: true); } catch { }
 }
 
+// ── Steam shutdown / restart orchestration ───────────────────────────────
+var restartRoot = Path.Combine(Path.GetTempPath(), "sbim-restart-" + Guid.NewGuid().ToString("N"));
+try
+{
+    var steamDir = Path.Combine(restartRoot, "steam");
+    Directory.CreateDirectory(steamDir);
+    await File.WriteAllTextAsync(Path.Combine(steamDir, "steam.exe"), "");
+
+    var running = false;
+    var events = new List<string>();
+    var restartService = new SteamRestartService(steamDir,
+        isRunning: () => running,
+        requestShutdown: _ => { events.Add("shutdown"); running = false; return Task.CompletedTask; },
+        startProcess: _ => { events.Add("start"); running = true; return true; },
+        delay: _ => Task.CompletedTask,
+        pollInterval: TimeSpan.FromMilliseconds(1),
+        stopTimeout: TimeSpan.FromMilliseconds(5),
+        startTimeout: TimeSpan.FromMilliseconds(5));
+
+    Check(SteamRestartService.ShutdownArguments == "-shutdown", "Steam shutdown uses the documented -shutdown argument");
+    Check(!restartService.IsRunning() && restartService.HasSteamExecutable,
+        "restart service reports Steam state and executable presence");
+
+    var firstStart = await restartService.StartAsync();
+    Check(firstStart.Success && firstStart.Started && running && events.SequenceEqual(new[] { "start" }),
+        "StartAsync launches steam.exe when Steam is not running");
+
+    var alreadyRunning = await restartService.StartAsync();
+    Check(alreadyRunning.Success && !alreadyRunning.Started && events.Count(e => e == "start") == 1,
+        "StartAsync does nothing when Steam is already running");
+
+    var restart = await restartService.RestartAsync();
+    Check(restart.Success && restart.WasRunning && restart.Stopped && restart.Started && running
+        && events.SequenceEqual(new[] { "start", "shutdown", "start" }),
+        "RestartAsync shuts Steam down first and starts it again afterwards");
+
+    running = false;
+    var stoppedWhenIdle = await restartService.ShutdownAsync();
+    Check(stoppedWhenIdle.Success && !stoppedWhenIdle.WasRunning && stoppedWhenIdle.Stopped
+        && stoppedWhenIdle.Message.Contains("未运行", StringComparison.Ordinal),
+        "ShutdownAsync succeeds immediately when Steam is not running");
+
+    var stuck = new SteamRestartService(steamDir,
+        isRunning: () => true,
+        requestShutdown: _ => Task.CompletedTask,
+        startProcess: _ => { events.Add("unexpected-start"); return true; },
+        delay: _ => Task.CompletedTask,
+        pollInterval: TimeSpan.FromMilliseconds(1),
+        stopTimeout: TimeSpan.FromMilliseconds(4),
+        startTimeout: TimeSpan.FromMilliseconds(4));
+    var timeoutRestart = await stuck.RestartAsync();
+    Check(!timeoutRestart.Success && !timeoutRestart.Stopped && !events.Contains("unexpected-start")
+        && timeoutRestart.Message.Contains("手动", StringComparison.Ordinal),
+        "a Steam shutdown timeout fails without force-killing or restarting");
+
+    var neverAppears = false;
+    var slowStart = new SteamRestartService(steamDir,
+        isRunning: () => neverAppears,
+        requestShutdown: _ => Task.CompletedTask,
+        startProcess: _ => true,
+        delay: _ => Task.CompletedTask,
+        pollInterval: TimeSpan.FromMilliseconds(1),
+        stopTimeout: TimeSpan.FromMilliseconds(4),
+        startTimeout: TimeSpan.FromMilliseconds(4));
+    var unconfirmed = await slowStart.StartAsync();
+    Check(unconfirmed.Success && unconfirmed.Started && unconfirmed.Message.Contains("未检测到", StringComparison.Ordinal),
+        "StartAsync reports an unconfirmed launch when the process does not appear in time");
+
+    var missingDir = new SteamRestartService(Path.Combine(restartRoot, "missing"));
+    Check(!missingDir.HasSteamExecutable && !(await missingDir.StartAsync()).Success,
+        "a missing steam.exe is reported instead of throwing");
+}
+finally
+{
+    try { if (Directory.Exists(restartRoot)) Directory.Delete(restartRoot, recursive: true); } catch { }
+}
+
+// ── Delete config: optional backup, placeholder cleanup, stale guards ────
+var deleteRoot = Path.Combine(Path.GetTempPath(), "sbim-delete-" + Guid.NewGuid().ToString("N"));
+try
+{
+    var deleteLibrary = Path.Combine(deleteRoot, "lib");
+    var deleteApps = Path.Combine(deleteLibrary, "steamapps");
+    var deleteCommon = Path.Combine(deleteApps, "common");
+    var deleteBackups = Path.Combine(deleteRoot, "backups");
+    Directory.CreateDirectory(deleteCommon);
+
+    async Task<(string AcfPath, AcfManifest Manifest, ManifestFileService Files)> CreateConfigAsync(
+        string appId, string content, string installDir, bool createPlaceholder)
+    {
+        var acfPath = Path.Combine(deleteApps, $"appmanifest_{appId}.acf");
+        content = content
+            .Replace("\"appid\"\t\t\"100\"", $"\"appid\"\t\t\"{appId}\"")
+            .Replace("\"installdir\"\t\t\"TestGame\"", $"\"installdir\"\t\t\"{installDir}\"")
+            .Replace("\"installdir\"\t\t\"RealGame\"", $"\"installdir\"\t\t\"{installDir}\"");
+        await File.WriteAllTextAsync(acfPath, content);
+        if (createPlaceholder)
+        {
+            var gameDir = Path.Combine(deleteCommon, installDir);
+            Directory.CreateDirectory(gameDir);
+            await File.WriteAllBytesAsync(Path.Combine(gameDir, "Game.exe"), Array.Empty<byte>());
+        }
+
+        var files = new ManifestFileService(deleteBackups);
+        var manifest = AcfDocument.Parse(acfPath, deleteLibrary, content);
+        return (acfPath, manifest, files);
+    }
+
+    // 1) Placeholder config with default options: backup + placeholder files + empty folder removed.
+    var placeholder = await CreateConfigAsync("100", sampleAcf, "PlaceholderGame", createPlaceholder: true);
+    var deletion = await new GameConfigDeletionService(placeholder.Files, () => false)
+        .DeleteAsync(placeholder.Manifest);
+    Check(deletion.AcfDeleted && !File.Exists(placeholder.AcfPath)
+        && deletion.BackupPath != null && File.Exists(deletion.BackupPath)
+        && Path.GetFileName(deletion.BackupPath).Contains("_deleted_", StringComparison.Ordinal),
+        "deleting a placeholder config removes the ACF and keeps a marked backup by default");
+    Check(deletion.PlaceholderFilesDeleted && deletion.GameDirectoryRemoved
+        && !Directory.Exists(Path.Combine(deleteCommon, "PlaceholderGame")),
+        "deleting a placeholder config removes zero-byte placeholder files and the empty folder");
+
+    // Backup inventory sees the deletion backup and can restore it.
+    var backupList = placeholder.Files.ListBackups();
+    Check(backupList.Any(item => item.AppId == "100" && item.IsDeletionBackup),
+        "backup inventory lists the deletion backup with its AppID");
+
+    // 2) Without backup: ACF gone, nothing written to the backup root.
+    var noBackupLibrary = Path.Combine(deleteRoot, "lib2");
+    Directory.CreateDirectory(Path.Combine(noBackupLibrary, "steamapps"));
+    var noBackupAcf = Path.Combine(noBackupLibrary, "steamapps", "appmanifest_100.acf");
+    await File.WriteAllTextAsync(noBackupAcf, sampleAcf);
+    var noBackupManifest = AcfDocument.Parse(noBackupAcf, noBackupLibrary, sampleAcf);
+    var noBackupFiles = new ManifestFileService(Path.Combine(deleteRoot, "backups2"));
+    var noBackupResult = await new GameConfigDeletionService(noBackupFiles, () => false)
+        .DeleteAsync(noBackupManifest, new ConfigDeleteOptions(DeletePlaceholderFiles: false, CreateBackup: false));
+    Check(noBackupResult.AcfDeleted && !File.Exists(noBackupAcf) && noBackupResult.BackupPath == null
+        && !Directory.Exists(Path.Combine(deleteRoot, "backups2")),
+        "backup can be turned off per deletion and is not written anywhere");
+
+    // 3) Real install: only the ACF is removed, game files stay.
+    var realAcf = sampleAcf
+        .Replace("\"SizeOnDisk\"\t\t\"0\"", "\"SizeOnDisk\"\t\t\"1048576\"")
+        .Replace("\"installdir\"\t\t\"TestGame\"", "\"installdir\"\t\t\"RealGame\"");
+    var real = await CreateConfigAsync("101", realAcf, "RealGame", createPlaceholder: false);
+    Directory.CreateDirectory(Path.Combine(deleteCommon, "RealGame"));
+    await File.WriteAllTextAsync(Path.Combine(deleteCommon, "RealGame", "data.bin"), "real game data");
+    var realResult = await new GameConfigDeletionService(real.Files, () => false)
+        .DeleteAsync(real.Manifest, new ConfigDeleteOptions(DeletePlaceholderFiles: true, CreateBackup: true));
+    Check(realResult.AcfDeleted && !File.Exists(real.AcfPath)
+        && File.Exists(Path.Combine(deleteCommon, "RealGame", "data.bin"))
+        && !realResult.PlaceholderFilesDeleted && !realResult.GameDirectoryRemoved,
+        "deleting a real-install config never touches files under steamapps\\common");
+
+    // 4) Placeholder folder with real content: folder and files are preserved with a warning.
+    var mixed = await CreateConfigAsync("102", sampleAcf, "MixedGame", createPlaceholder: true);
+    await File.WriteAllTextAsync(Path.Combine(deleteCommon, "MixedGame", "save.dat"), "not empty");
+    var mixedResult = await new GameConfigDeletionService(mixed.Files, () => false)
+        .DeleteAsync(mixed.Manifest);
+    Check(mixedResult.AcfDeleted && File.Exists(Path.Combine(deleteCommon, "MixedGame", "save.dat"))
+        && !mixedResult.GameDirectoryRemoved && mixedResult.Messages.Count > 0,
+        "a placeholder folder containing non-zero files is kept and explained");
+
+    // 5) Steam running blocks deletion.
+    var guarded = await CreateConfigAsync("103", sampleAcf, "GuardedGame", createPlaceholder: false);
+    var blocked = false;
+    try
+    {
+        await new GameConfigDeletionService(guarded.Files, () => true).DeleteAsync(guarded.Manifest);
+    }
+    catch (InvalidOperationException) { blocked = true; }
+    Check(blocked && File.Exists(guarded.AcfPath), "deleting a config is refused while Steam is running");
+
+    // 6) ACF rewritten after the scan (same BuildID, different content) is rejected.
+    var changed = await CreateConfigAsync("104", healthyAcf, "ChangedGame", createPlaceholder: false);
+    await File.WriteAllTextAsync(changed.AcfPath,
+        healthyAcf.Replace("\"StateFlags\"\t\t\"4\"", "\"StateFlags\"\t\t\"6\""));
+    var staleRejected = false;
+    try
+    {
+        await new GameConfigDeletionService(changed.Files, () => false).DeleteAsync(changed.Manifest);
+    }
+    catch (InvalidOperationException) { staleRejected = true; }
+    Check(staleRejected && File.Exists(changed.AcfPath),
+        "a config edited after the scan is not deleted until the list is refreshed");
+
+    // 7) BackupAndDeleteAsync only accepts appmanifest_<AppID>.acf inside steamapps.
+    var wrongTarget = Path.Combine(deleteRoot, "appmanifest_100.acf");
+    await File.WriteAllTextAsync(wrongTarget, sampleAcf);
+    var pathRejected = false;
+    try { await placeholder.Files.BackupAndDeleteAsync(wrongTarget, "100", "111", true); }
+    catch (InvalidOperationException) { pathRejected = true; }
+    Check(pathRejected && File.Exists(wrongTarget), "deleting a file outside steamapps is refused");
+
+    // 8) Restore a backup over a changed ACF (backs up the current file first).
+    var restoreDir = Path.Combine(deleteRoot, "restore");
+    var restoreApps = Path.Combine(restoreDir, "steamapps");
+    Directory.CreateDirectory(restoreApps);
+    var restoreAcf = Path.Combine(restoreApps, "appmanifest_100.acf");
+    var restoreFiles = new ManifestFileService(Path.Combine(restoreDir, "backups"));
+    await File.WriteAllTextAsync(restoreAcf, sampleAcf);
+    await restoreFiles.WriteWithBackupAsync(restoreAcf, sampleAcf.Replace("\"buildid\"\t\t\"111\"", "\"buildid\"\t\t\"222\""),
+        "100", "111", "222");
+    var restoreBackups = restoreFiles.ListBackups();
+    var restoreWrite = await restoreFiles.RestoreBackupAsync(restoreBackups.First(item => !item.IsDeletionBackup), restoreAcf);
+    Check(restoreWrite.Changed && restoreWrite.BackupPath != null
+        && AcfDocument.ReadString(await File.ReadAllTextAsync(restoreAcf), "buildid") == "111",
+        "restoring a backup rewrites the ACF and backs up the replaced file");
+
+    var removedBackups = restoreFiles.DeleteAllBackups();
+    Check(removedBackups == restoreFiles.ListBackups().Count + removedBackups && restoreFiles.ListBackups().Count == 0,
+        "clearing all backups removes every backup file");
+}
+finally
+{
+    try { if (Directory.Exists(deleteRoot)) Directory.Delete(deleteRoot, recursive: true); } catch { }
+}
+
+// ── Download residue cleanup ──────────────────────────────────────────────
+var cleanupRoot = Path.Combine(Path.GetTempPath(), "sbim-cleanup-" + Guid.NewGuid().ToString("N"));
+try
+{
+    var cleanupLibrary = Path.Combine(cleanupRoot, "lib");
+    var cleanupApps = Path.Combine(cleanupLibrary, "steamapps");
+    var downloading = Path.Combine(cleanupApps, "downloading");
+    var tempDir = Path.Combine(cleanupApps, "temp");
+    var commonDir = Path.Combine(cleanupApps, "common", "100");
+    Directory.CreateDirectory(Path.Combine(downloading, "100", "nested"));
+    Directory.CreateDirectory(Path.Combine(tempDir, "200"));
+    Directory.CreateDirectory(Path.Combine(cleanupApps, "common", "100"));
+    Directory.CreateDirectory(Path.Combine(cleanupApps, "downloading2", "100"));
+
+    await File.WriteAllBytesAsync(Path.Combine(downloading, "100", "chunk1.dat"), new byte[10]);
+    await File.WriteAllBytesAsync(Path.Combine(downloading, "100", "nested", "chunk2.dat"), new byte[5]);
+    await File.WriteAllBytesAsync(Path.Combine(downloading, "stray.patch"), new byte[3]);
+    await File.WriteAllBytesAsync(Path.Combine(tempDir, "200", "part.tmp"), new byte[7]);
+    await File.WriteAllBytesAsync(Path.Combine(commonDir, "game.bin"), new byte[99]);
+    await File.WriteAllBytesAsync(Path.Combine(cleanupApps, "downloading2", "100", "keep.dat"), new byte[4]);
+    await File.WriteAllTextAsync(Path.Combine(cleanupApps, "appmanifest_100.acf"), sampleAcf);
+
+    var cleanupService = new SteamDownloadCleanupService(new ManifestFileService(Path.Combine(cleanupRoot, "backups")), () => false);
+    var scanResult = cleanupService.Scan(new[] { cleanupLibrary },
+        new Dictionary<string, string> { ["100"] = "Test Game" });
+    Check(scanResult.Errors.Count == 0 && scanResult.Residues.Count == 3,
+        "residue scan only reads steamapps\\downloading and steamapps\\temp");
+    var appResidue = scanResult.Residues.Single(r => r.Kind == "downloading" && r.AppId == "100");
+    Check(appResidue.Bytes == 15 && appResidue.FileCount == 2 && appResidue.GameName == "Test Game",
+        "residue scan reports AppID folder size, file count and game name");
+    Check(scanResult.Residues.Any(r => r.Kind == "downloading" && r.AppId == "" && r.Path.EndsWith("stray.patch")),
+        "loose files under downloading are reported as residue");
+    Check(scanResult.Residues.All(r => !r.Path.Contains("common", StringComparison.OrdinalIgnoreCase)
+        && !r.Path.Contains("downloading2", StringComparison.OrdinalIgnoreCase)),
+        "residue scan ignores common and look-alike folders");
+
+    var badPath = new DownloadResidue(cleanupLibrary, "downloading",
+        "100", Path.Combine(cleanupApps, "common", "100"), 99, 1, DateTimeOffset.UtcNow);
+    var sneakyPath = new DownloadResidue(cleanupLibrary, "downloading",
+        "100", Path.Combine(downloading, "..", "common", "100"), 99, 1, DateTimeOffset.UtcNow);
+    var siblingPath = new DownloadResidue(cleanupLibrary, "downloading",
+        "100", Path.Combine(cleanupApps, "downloading2", "100"), 4, 1, DateTimeOffset.UtcNow);
+    var rootPath = new DownloadResidue(cleanupLibrary, "downloading", "", downloading, 0, 0, DateTimeOffset.UtcNow);
+    Check(!SteamDownloadCleanupService.IsAllowedCleanupPath(badPath, out _)
+        && !SteamDownloadCleanupService.IsAllowedCleanupPath(sneakyPath, out _)
+        && !SteamDownloadCleanupService.IsAllowedCleanupPath(siblingPath, out _)
+        && !SteamDownloadCleanupService.IsAllowedCleanupPath(rootPath, out _),
+        "cleanup path whitelist rejects common, traversal, sibling folders and the root itself");
+
+    var blockedCleanup = false;
+    try
+    {
+        await new SteamDownloadCleanupService(new ManifestFileService(Path.Combine(cleanupRoot, "backups")), () => true)
+            .DeleteAsync(scanResult.Residues);
+    }
+    catch (InvalidOperationException) { blockedCleanup = true; }
+    Check(blockedCleanup && Directory.Exists(Path.Combine(downloading, "100")),
+        "download cleanup is refused while Steam is running");
+
+    // Read-only files are cleared and removed.
+    File.SetAttributes(Path.Combine(downloading, "100", "chunk1.dat"), FileAttributes.ReadOnly);
+    var deleted = await cleanupService.DeleteAsync(scanResult.Residues);
+    Check(deleted.DeletedCount == 3 && deleted.FreedBytes == 25 && !deleted.HasFailures
+        && !Directory.Exists(Path.Combine(downloading, "100"))
+        && !File.Exists(Path.Combine(downloading, "stray.patch"))
+        && !Directory.Exists(Path.Combine(tempDir, "200")),
+        "cleanup deletes the selected residues, including read-only files");
+    Check(File.Exists(Path.Combine(commonDir, "game.bin"))
+        && File.Exists(Path.Combine(cleanupApps, "downloading2", "100", "keep.dat")),
+        "cleanup leaves real game files and look-alike folders untouched");
+
+    // One locked entry must not stop the remaining entries.
+    var lockedDir = Path.Combine(downloading, "300");
+    Directory.CreateDirectory(lockedDir);
+    var lockedFile = Path.Combine(lockedDir, "locked.dat");
+    await File.WriteAllBytesAsync(lockedFile, new byte[6]);
+    var freeDir = Path.Combine(tempDir, "400");
+    Directory.CreateDirectory(freeDir);
+    await File.WriteAllBytesAsync(Path.Combine(freeDir, "free.dat"), new byte[8]);
+    var lockedScan = cleanupService.Scan(new[] { cleanupLibrary });
+    using (var hold = new FileStream(lockedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+    {
+        var partial = await cleanupService.DeleteAsync(lockedScan.Residues);
+        Check(partial.DeletedCount == 1 && partial.HasFailures && partial.Failures.Count == 1
+            && !Directory.Exists(freeDir) && Directory.Exists(lockedDir),
+            "a locked residue is reported without aborting the other deletions");
+    }
+    await cleanupService.DeleteAsync(cleanupService.Scan(new[] { cleanupLibrary }).Residues);
+
+    // Reset download state on the ACF (keeps BuildID, backs up).
+    var dirtyAcf = healthyAcf
+        .Replace("\"StateFlags\"\t\t\"4\"", "\"StateFlags\"\t\t\"1026\"")
+        .Replace("\"TargetBuildID\"\t\t\"0\"", "\"TargetBuildID\"\t\t\"999\"");
+    dirtyAcf = dirtyAcf.Replace("\"UserConfig\"", "\"BytesToDownload\"\t\t\"100\"\n\t\"BytesDownloaded\"\t\t\"50\"\n\t\"StagingSize\"\t\t\"20\"\n\t\"UserConfig\"");
+    var repairAcf = Path.Combine(cleanupApps, "appmanifest_100.acf");
+    await File.WriteAllTextAsync(repairAcf, dirtyAcf);
+    var repairManifest = AcfDocument.Parse(repairAcf, cleanupLibrary, dirtyAcf);
+    var repairedAcf = await cleanupService.RepairManifestStateAsync(repairManifest);
+    Check(repairedAcf.UpdatedManifest.StateFlags == "4" && repairedAcf.UpdatedManifest.TargetBuildId == "0"
+        && repairedAcf.UpdatedManifest.PendingBytes == 0 && repairedAcf.UpdatedManifest.StagingSize == 0
+        && repairedAcf.UpdatedManifest.BuildId == "111" && repairedAcf.Write.BackupPath != null,
+        "repairing download state resets flags and counters while keeping the BuildID and backing up");
+
+    var staleRepair = false;
+    try
+    {
+        await cleanupService.RepairManifestStateAsync(repairManifest);
+    }
+    catch (InvalidOperationException) { staleRepair = true; }
+    Check(staleRepair, "repairing download state refuses an ACF changed since the scan");
+}
+finally
+{
+    try { if (Directory.Exists(cleanupRoot)) Directory.Delete(cleanupRoot, recursive: true); } catch { }
+}
+
+// ── AppID input parsing and Steam store search ────────────────────────────
+Check(SteamAppIdInput.TryParse("730", out var parsedId) && parsedId == "730"
+    && SteamAppIdInput.TryParse(" https://store.steampowered.com/app/4162040/Zenless_Zone_Zero/ ", out parsedId) && parsedId == "4162040"
+    && SteamAppIdInput.TryParse("steam://rungameid/730", out parsedId) && parsedId == "730"
+    && SteamAppIdInput.TryParse("steam://store/400", out parsedId) && parsedId == "400"
+    && SteamAppIdInput.TryParse("https://steamdb.info/app/400/", out parsedId) && parsedId == "400",
+    "AppID input accepts bare IDs, store links, steam:// links and SteamDB links");
+Check(!SteamAppIdInput.TryParse("", out _) && !SteamAppIdInput.TryParse("0", out _)
+    && !SteamAppIdInput.TryParse("4294967296", out _) && !SteamAppIdInput.TryParse("abc", out _)
+    && !SteamAppIdInput.TryParse("-1", out _) && !SteamAppIdInput.TryParse("https://example.com/game", out _),
+    "AppID input rejects invalid values and unrelated text");
+
+const string storeSearchJson = """
+{
+  "total": 4,
+  "items": [
+    { "type": "app", "id": 4162040, "name": "绝区零", "tiny_image": "https://cdn.test/zzz.jpg" },
+    { "type": "bundle", "id": 999999, "name": "绝区零 Bundle", "tiny_image": "" },
+    { "type": "app", "id": 123, "name": "Other Game", "tiny_image": "https://cdn.test/other.jpg" },
+    { "type": "sub", "id": 555, "name": "Package", "tiny_image": "" }
+  ]
+}
+""";
+var parsedStore = SteamStoreSearchService.Parse(storeSearchJson);
+Check(parsedStore.Count == 2 && parsedStore[0].AppId == "4162040" && parsedStore[0].Name == "绝区零"
+    && parsedStore[0].ImageUrl == "https://cdn.test/zzz.jpg" && parsedStore[1].AppId == "123",
+    "store search parsing keeps apps only and preserves numeric AppIDs");
+
+var manyApps = new StringBuilder("{\"total\":12,\"items\":[");
+for (var i = 0; i < 12; i++)
+{
+    if (i > 0) manyApps.Append(',');
+    manyApps.Append($"{{\"type\":\"app\",\"id\":{1000 + i},\"name\":\"Game {i}\",\"tiny_image\":\"\"}}");
+}
+manyApps.Append("]}");
+Check(SteamStoreSearchService.Parse(manyApps.ToString()).Count == 10,
+    "store search returns at most 10 candidates");
+
+var storeRequests = new List<Uri>();
+using var storeHttp = new HttpClient(new StubHandler((request, _) =>
+{
+    storeRequests.Add(request.RequestUri!);
+    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+    {
+        Content = new StringContent(storeSearchJson),
+    });
+}));
+var storeClock = new DateTimeOffset(2026, 12, 23, 0, 0, 0, TimeSpan.Zero);
+var storeSearch = new SteamStoreSearchService(storeHttp, new Uri("https://store.test/api/storesearch/"),
+    TimeSpan.FromMinutes(5), () => storeClock);
+var firstSearch = await storeSearch.SearchAsync("绝区零 & more");
+var cachedSearch = await storeSearch.SearchAsync("绝区零 & more");
+var uri = storeRequests.Single();
+Check(firstSearch.Count == 2 && cachedSearch.Count == 2 && storeRequests.Count == 1
+    && uri.Query.Contains("term=" + Uri.EscapeDataString("绝区零 & more"), StringComparison.Ordinal)
+    && uri.Query.Contains("l=schinese", StringComparison.Ordinal) && uri.Query.Contains("cc=CN", StringComparison.Ordinal),
+    "store search calls the injectable endpoint once and caches identical terms");
+storeClock = storeClock.AddMinutes(6);
+await storeSearch.SearchAsync("绝区零 & more");
+Check(storeRequests.Count == 2, "store search cache expires after its lifetime");
+Check((await storeSearch.SearchAsync("   ")).Count == 0, "empty search terms do not hit the network");
+
+using var failingStoreHttp = new HttpClient(new StubHandler((_, _) =>
+    Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError))));
+var httpError = "";
+try { await new SteamStoreSearchService(failingStoreHttp).SearchAsync("zzz"); }
+catch (SteamStoreSearchException ex) { httpError = ex.Message; }
+Check(httpError.Contains("HTTP 500", StringComparison.Ordinal), "store search HTTP failures surface a readable error");
+
+using var brokenStoreHttp = new HttpClient(new StubHandler((_, _) =>
+    Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("not json") })));
+var jsonError = "";
+try { await new SteamStoreSearchService(brokenStoreHttp).SearchAsync("zzz"); }
+catch (SteamStoreSearchException ex) { jsonError = ex.Message; }
+Check(jsonError.Contains("无法解析", StringComparison.Ordinal), "store search JSON failures surface a readable error");
+
+using var timeoutStoreHttp = new HttpClient(new StubHandler((_, _) => throw new TaskCanceledException("timeout")));
+var timeoutError = "";
+try { await new SteamStoreSearchService(timeoutStoreHttp).SearchAsync("zzz"); }
+catch (SteamStoreSearchException ex) { timeoutError = ex.Message; }
+Check(timeoutError.Contains("超时", StringComparison.Ordinal), "store search timeouts surface a readable error");
+
+using var cancelStoreHttp = new HttpClient(new StubHandler(async (_, token) =>
+{
+    await Task.Delay(Timeout.Infinite, token);
+    return new HttpResponseMessage(HttpStatusCode.OK);
+}));
+using var searchCts = new CancellationTokenSource();
+searchCts.Cancel();
+var cancelPropagated = false;
+try { await new SteamStoreSearchService(cancelStoreHttp).SearchAsync("zzz", searchCts.Token); }
+catch (OperationCanceledException) { cancelPropagated = true; }
+catch (SteamStoreSearchException) { cancelPropagated = false; }
+Check(cancelPropagated, "caller cancellation propagates as OperationCanceledException");
+
+// ── Existing config detection + hash-guarded writes ───────────────────────
+var conflictRoot = Path.Combine(Path.GetTempPath(), "sbim-conflict-" + Guid.NewGuid().ToString("N"));
+try
+{
+    var conflictLibrary = Path.Combine(conflictRoot, "lib");
+    var conflictApps = Path.Combine(conflictLibrary, "steamapps");
+    Directory.CreateDirectory(conflictApps);
+    await File.WriteAllTextAsync(Path.Combine(conflictApps, "appmanifest_100.acf"), sampleAcf);
+    var existing = GameConfigService.FindExistingConfig("100", new[] { conflictLibrary });
+    Check(existing != null && existing.AppId == "100" && existing.LooksLikePlaceholder,
+        "existing config detection finds an AppID in the configured libraries");
+    Check(GameConfigService.FindExistingConfig("999", new[] { conflictLibrary }) == null,
+        "existing config detection returns null for an unused AppID");
+
+    // Same BuildID but edited state after the scan must be rejected by the hash guard.
+    var hashService = new BuildIdUpdateService(
+        new StubPublicBuildProvider("222", new Dictionary<string, string>()),
+        new ManifestFileService(Path.Combine(conflictRoot, "backups")));
+    var scanned = hashService.Scan(new[] { conflictLibrary }).Manifests.Single();
+    await File.WriteAllTextAsync(Path.Combine(conflictApps, "appmanifest_100.acf"),
+        sampleAcf.Replace("\"StateFlags\"\t\t\"4\"", "\"StateFlags\"\t\t\"6\""));
+    var hashRejected = false;
+    try { await hashService.UpdateAsync(scanned, "222"); }
+    catch (InvalidOperationException) { hashRejected = true; }
+    Check(hashRejected && AcfDocument.ReadString(
+            await File.ReadAllTextAsync(Path.Combine(conflictApps, "appmanifest_100.acf")), "StateFlags") == "6",
+        "a same-BuildID ACF edit after the scan is rejected by the content hash check");
+}
+finally
+{
+    try { if (Directory.Exists(conflictRoot)) Directory.Delete(conflictRoot, recursive: true); } catch { }
+}
+
+// ── Settings defaults for the new auto-restart preference ────────────────
+Check(new AppSettings().AutoRestartSteamAfterWrite, "auto restart Steam is enabled by default");
+var autoRestartSettingsPath = Path.Combine(Path.GetTempPath(), "sbim-settings2-" + Guid.NewGuid().ToString("N"), "settings.json");
+try
+{
+    var autoRestartStore = new SettingsService(autoRestartSettingsPath);
+    autoRestartStore.Save(new AppSettings { AutoRestartSteamAfterWrite = false });
+    Check(!autoRestartStore.Load().AutoRestartSteamAfterWrite,
+        "auto restart Steam preference round-trips through settings.json");
+}
+finally
+{
+    try { Directory.Delete(Path.GetDirectoryName(autoRestartSettingsPath)!, recursive: true); } catch { }
+}
+
 if (args.Contains("--live"))
 {
     var live = await new SteamAppInfoService().GetAppInfoAsync("4162040");

@@ -15,6 +15,20 @@ public sealed record ManifestWriteResult(
     public bool CreatedNewFile => !Changed && BackupPath == null && string.IsNullOrEmpty(OldBuildId);
 }
 
+/// <summary>Result of backing up (optionally) and deleting one appmanifest file.</summary>
+public sealed record ManifestDeleteResult(bool Deleted, string? BackupPath, bool BackupSkipped);
+
+public sealed record ManifestDeleteOptions(bool CreateBackup = true);
+
+/// <summary>One file under the backup root, shown in the backup manager.</summary>
+public sealed record ManifestBackupInfo(
+    string AppId,
+    string FilePath,
+    string FileName,
+    DateTimeOffset CreatedAt,
+    long Size,
+    bool IsDeletionBackup);
+
 public sealed record PlaceholderResult(
     string GameDirPath,
     string ExePath,

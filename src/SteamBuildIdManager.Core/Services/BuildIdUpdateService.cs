@@ -304,7 +304,9 @@ public sealed class BuildIdUpdateService
         var content = await File.ReadAllTextAsync(manifest.FilePath, cancellationToken).ConfigureAwait(false);
         var current = AcfDocument.Parse(manifest.FilePath, manifest.LibraryPath, content);
 
-        // Refuse to overwrite changes made by Steam or another tool after the scan.
+        // Refuse to overwrite changes made by Steam or another tool after the scan. The hash catches
+        // edits that keep the same BuildID (for example Steam queuing a target or rewriting state).
+        EnsureUnchangedSinceScan(manifest, content);
         if (!string.Equals(current.BuildId, manifest.BuildId, StringComparison.Ordinal))
             throw new InvalidOperationException("ACF 已被其他程序修改，请刷新列表后重试。");
         if (!string.Equals(current.AppId, manifest.AppId, StringComparison.Ordinal))
@@ -355,6 +357,15 @@ public sealed class BuildIdUpdateService
     }
 
     private static string Shorten(string message) => message.Length <= 160 ? message : message[..160] + "…";
+
+    /// <summary>Reject a write when the on-disk ACF differs from the snapshot that was scanned.</summary>
+    internal static void EnsureUnchangedSinceScan(AcfManifest manifest, string currentContent)
+    {
+        if (manifest.ContentHash.Length > 0
+            && !string.Equals(AcfDocument.ComputeContentHash(currentContent), manifest.ContentHash,
+                StringComparison.Ordinal))
+            throw new InvalidOperationException("ACF 已被其他程序修改，请刷新列表后重试。");
+    }
 }
 
 /// <summary>Detects a running Steam client; edits made while Steam is running can be overwritten.</summary>

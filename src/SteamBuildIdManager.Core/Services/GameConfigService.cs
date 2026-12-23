@@ -62,6 +62,31 @@ public sealed class GameConfigService
             _steam.GenerateLaunchCommandFromExe(request.RealGameExePath, request.LaunchArguments));
     }
 
+    /// <summary>Find an existing appmanifest for this AppID in any of the given library roots.</summary>
+    public static AcfManifest? FindExistingConfig(string appId, IEnumerable<string>? libraryRoots)
+    {
+        if (!SteamAppInfoService.TryNormalizeAppId(appId, out var normalizedAppId) || libraryRoots == null)
+            return null;
+
+        foreach (var rawRoot in libraryRoots)
+        {
+            try
+            {
+                if (!SteamLocator.IsLibraryRoot(rawRoot)) continue;
+                var root = SteamLocator.NormalizeLibraryRoot(rawRoot);
+                var path = Path.Combine(root, "steamapps", $"appmanifest_{normalizedAppId}.acf");
+                if (!File.Exists(path)) continue;
+                return AcfDocument.Parse(path, root, File.ReadAllText(path));
+            }
+            catch
+            {
+                // An unreadable ACF in one library must not hide a valid one in another.
+            }
+        }
+
+        return null;
+    }
+
     public static string? Validate(GameConfigRequest request, out string normalizedAppId,
         out string? libraryRoot, out string? steamInstallPath)
     {

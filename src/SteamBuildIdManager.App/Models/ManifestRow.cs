@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 using SteamBuildIdManager.Core.Models;
 using Windows.UI;
@@ -65,6 +66,13 @@ public sealed class ManifestRow : INotifyPropertyChanged
     public bool CanUpdate => State == BuildIdState.UpdateAvailable
         && !string.IsNullOrWhiteSpace(LatestBuildId);
 
+    /// <summary>True when download folders or an abnormal ACF download state exist for this AppID.</summary>
+    public bool HasDownloadResidue { get; private set; }
+
+    public bool CanCleanup => HasDownloadResidue || Manifest.NeedsStateRepair;
+
+    public Visibility CleanupVisibility => CanCleanup ? Visibility.Visible : Visibility.Collapsed;
+
     public string ToolTip
     {
         get
@@ -97,6 +105,13 @@ public sealed class ManifestRow : INotifyPropertyChanged
         RaiseAll();
     }
 
+    public void SetHasDownloadResidue(bool value)
+    {
+        if (HasDownloadResidue == value) return;
+        HasDownloadResidue = value;
+        RaiseAll();
+    }
+
     public void MarkUnknown()
     {
         State = BuildIdState.Unknown;
@@ -125,6 +140,7 @@ public sealed class ManifestRow : INotifyPropertyChanged
                      nameof(Manifest), nameof(LatestBuildId), nameof(State), nameof(Message), nameof(Source),
                      nameof(BuildId), nameof(LatestBuildIdDisplay), nameof(StatusText),
                      nameof(StatusGlyph), nameof(StatusBrush), nameof(CanUpdate), nameof(ToolTip),
+                     nameof(HasDownloadResidue), nameof(CanCleanup), nameof(CleanupVisibility),
                  })
         {
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));

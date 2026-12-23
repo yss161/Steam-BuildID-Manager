@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using SteamBuildIdManager.Core.Models;
 using SteamBuildIdManager.Core.Services;
+using SteamBuildIdManager.Models;
 
 namespace SteamBuildIdManager.Views.Pages;
 
@@ -11,14 +12,18 @@ public sealed partial class SettingsPage : Page
 {
     private readonly SettingsService _settingsService = new();
     private readonly SteamLoginUsersService _loginUsersService = new();
+    private readonly ManifestFileService _backupFiles = new();
     private readonly ObservableCollection<string> _libraries = new();
+    private readonly ObservableCollection<BackupRow> _backups = new();
     private AppSettings _settings = new();
     private bool _suppressAppearanceEvents;
+    private bool _suppressRestartToggle;
 
     public SettingsPage()
     {
         InitializeComponent();
         LibraryList.ItemsSource = _libraries;
+        BackupList.ItemsSource = _backups;
         Loaded += (_, _) => LoadSettings();
     }
 
@@ -43,6 +48,12 @@ public sealed partial class SettingsPage : Page
         }
 
         LoadAppearance();
+
+        _suppressRestartToggle = true;
+        AutoRestartSettingsToggle.IsOn = _settings.AutoRestartSteamAfterWrite;
+        _suppressRestartToggle = false;
+        RefreshSteamStatus();
+        LoadBackups();
 
         UpdateSaveStatus(_libraries.Count == 0
             ? "尚未检测到 Steam 库，请手动添加。"
@@ -459,6 +470,247 @@ public sealed partial class SettingsPage : Page
 
         ShowInfo("设置已保存", "返回 BuildID 管理页面即可扫描并检测更新。", InfoBarSeverity.Success);
         UpdateSaveStatus("已保存。");
+        RefreshSteamStatus();
+        LoadBackups();
+    }
+
+    // ── Steam client controls ─────────────────────────────────────────────
+
+    private string ResolveSteamInstallPath()
+    {
+        var typed = InstallPathBox.Text.Trim();
+        if (!string.IsNullOrWhiteSpace(typed)) return typed;
+        if (!string.IsNullOrWhiteSpace(_settings.SteamInstallPath)) return _settings.SteamInstallPath;
+        return SteamLocator.DetectSteamInstallPath() ?? "";
+    }
+
+    private SteamRestartService CreateSteamService() => new(ResolveSteamInstallPath());
+
+    private void RefreshSteamStatus()
+    {
+        try
+        {
+            var steam = CreateSteamService();
+            var running = steam.IsRunning();
+            SteamStatusText.Text = running ? "Steam 正在运行" : "Steam 未运行";
+            StopSteamButton.IsEnabled = running;
+            RestartSteamButton.IsEnabled = steam.HasSteamExecutable;
+        }
+        catch (Exception ex)
+        {
+            SteamStatusText.Text = "无法读取 Steam 状态：" + ex.Message;
+        }
+    }
+
+    private void RefreshSteamStatus_Click(object sender, RoutedEventArgs e) => RefreshSteamStatus();
+
+    private async void RestartSteam_Click(object sender, RoutedEventArgs e)
+    {
+        var steam = CreateSteamService();
+        if (!steam.HasSteamExecutable)
+        {
+            ShowInfo("找不到 steam.exe", "请先填写正确的 Steam 安装路径并保存设置。", InfoBarSeverity.Warning);
+            return;
+        }
+
+        RestartSteamButton.IsEnabled = false;
+        StopSteamButton.IsEnabled = false;
+        SteamStatusText.Text = "正在重启 Steam…";
+        try
+        {
+            AppLog.Info("设置页：正在重启 Steam…");
+            var result = await steam.RestartAsync();
+            AppLog.Info(result.Message);
+            ShowInfo(result.Success ? "Steam 已重启" : "重启 Steam 失败", result.Message,
+                result.Success ? InfoBarSeverity.Success : InfoBarSeverity.Warning);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("重启 Steam 失败", ex);
+            ShowInfo("重启 Steam 失败", ex.Message, InfoBarSeverity.Error);
+        }
+        finally
+        {
+            RestartSteamButton.IsEnabled = true;
+            RefreshSteamStatus();
+        }
+    }
+
+    private async void StopSteam_Click(object sender, RoutedEventArgs e)
+    {
+        var steam = CreateSteamService();
+        if (!steam.IsRunning())
+        {
+            ShowInfo("Steam 未运行", "当前没有检测到 Steam 进程。", InfoBarSeverity.Informational);
+            RefreshSteamStatus();
+            return;
+        }
+
+        var confirm = new ContentDialog
+        {
+            Title = "退出 Steam？",
+            Content = new TextBlock
+            {
+                Text = "将请求 Steam 完全退出（等同于任务栏托盘 → 退出）。退出后不会再自动启动。",
+                TextWrapping = TextWrapping.Wrap,
+            },
+            PrimaryButtonText = "退出 Steam",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = XamlRoot,
+        };
+        if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
+
+        StopSteamButton.IsEnabled = false;
+        SteamStatusText.Text = "正在退出 Steam…";
+        try
+        {
+            var result = await steam.ShutdownAsync();
+            if (result.Success) AppLog.Success(result.Message);
+            else AppLog.Warning(result.Message);
+            ShowInfo(result.Success ? "Steam 已退出" : "无法退出 Steam", result.Message,
+                result.Success ? InfoBarSeverity.Success : InfoBarSeverity.Warning);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("退出 Steam 失败", ex);
+            ShowInfo("退出 Steam 失败", ex.Message, InfoBarSeverity.Error);
+        }
+        finally
+        {
+            RefreshSteamStatus();
+        }
+    }
+
+    private void AutoRestartSettings_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_suppressRestartToggle) return;
+        var enabled = AutoRestartSettingsToggle.IsOn;
+        _settingsService.Update(settings => settings.AutoRestartSteamAfterWrite = enabled);
+        _settings.AutoRestartSteamAfterWrite = enabled;
+        UpdateSaveStatus(enabled ? "已开启：写入配置后自动重启 Steam。" : "已关闭：写入配置后不自动重启 Steam。");
+    }
+
+    // ── ACF backup manager ────────────────────────────────────────────────
+
+    private void LoadBackups()
+    {
+        _backups.Clear();
+        var all = _backupFiles.ListBackups();
+        var targets = ResolveBackupTargets(all.Select(backup => backup.AppId));
+        foreach (var backup in all.Take(30))
+        {
+            targets.TryGetValue(backup.AppId, out var targetPath);
+            _backups.Add(new BackupRow(backup, targetPath));
+        }
+
+        BackupSummaryText.Text = all.Count == 0
+            ? $"暂无备份 · 目录：{AppPaths.DefaultBackupRoot}"
+            : $"共 {all.Count} 份备份" + (all.Count > 30 ? "（仅显示最近 30 份）" : "") +
+              $" · 目录：{AppPaths.DefaultBackupRoot}";
+        ClearBackupsButton.IsEnabled = all.Count > 0;
+    }
+
+    private Dictionary<string, string> ResolveBackupTargets(IEnumerable<string> appIds)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        var roots = _libraries
+            .Where(SteamLocator.IsLibraryRoot)
+            .Select(SteamLocator.NormalizeLibraryRoot)
+            .Concat(SteamLocator.DetectLibraryPaths(ResolveSteamInstallPath()))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        foreach (var appId in appIds.Distinct(StringComparer.Ordinal))
+        {
+            if (!SteamAppInfoService.TryNormalizeAppId(appId, out var normalized)) continue;
+            foreach (var root in roots)
+            {
+                var path = Path.Combine(root, "steamapps", $"appmanifest_{normalized}.acf");
+                if (!File.Exists(path)) continue;
+                result[appId] = path;
+                break;
+            }
+        }
+
+        return result;
+    }
+
+    private void RefreshBackups_Click(object sender, RoutedEventArgs e)
+    {
+        LoadBackups();
+        ShowInfo("备份列表已刷新", $"共 {_backups.Count} 份（最多显示最近 30 份）。", InfoBarSeverity.Informational);
+    }
+
+    private async void RestoreBackup_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: BackupRow row }) return;
+        if (!row.CanRestore || string.IsNullOrWhiteSpace(row.TargetPath)) return;
+
+        var steam = CreateSteamService();
+        if (steam.IsRunning())
+        {
+            ShowInfo("Steam 正在运行", "请先完全退出 Steam（可使用上方“退出 Steam”按钮）再还原备份，避免被客户端覆盖。",
+                InfoBarSeverity.Warning);
+            return;
+        }
+
+        var confirm = new ContentDialog
+        {
+            Title = "还原 ACF 备份",
+            Content = new TextBlock
+            {
+                Text = $"将用 {row.TimeText} 的备份（AppID {row.AppId}，{row.KindText}）覆盖：\n{row.TargetPath}\n\n" +
+                       "当前 ACF 会先自动备份。还原后需要重启 Steam 生效。",
+                TextWrapping = TextWrapping.Wrap,
+            },
+            PrimaryButtonText = "还原",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = XamlRoot,
+        };
+        if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
+
+        try
+        {
+            var result = await _backupFiles.RestoreBackupAsync(row.Backup, row.TargetPath!);
+            AppLog.Success($"已还原 AppID {row.AppId} 的备份：{row.Backup.FileName}" +
+                           (result.BackupPath == null ? "" : $"，原 ACF 备份：{result.BackupPath}"));
+            ShowInfo("备份已还原",
+                result.Changed
+                    ? $"已还原 AppID {row.AppId} 的 ACF（BuildID {result.NewBuildId}）。重启 Steam 后生效。"
+                    : "备份内容与当前 ACF 相同，无需修改。",
+                InfoBarSeverity.Success);
+            LoadBackups();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"还原 AppID {row.AppId} 的备份失败", ex);
+            ShowInfo("还原失败", ex.Message, InfoBarSeverity.Error);
+        }
+    }
+
+    private async void ClearBackups_Click(object sender, RoutedEventArgs e)
+    {
+        var confirm = new ContentDialog
+        {
+            Title = "清理全部备份？",
+            Content = new TextBlock
+            {
+                Text = $"将删除 {AppPaths.DefaultBackupRoot} 下的全部 ACF 备份文件，且无法恢复。",
+                TextWrapping = TextWrapping.Wrap,
+            },
+            PrimaryButtonText = "全部删除",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = XamlRoot,
+        };
+        if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
+
+        var removed = _backupFiles.DeleteAllBackups();
+        AppLog.Info($"已清理全部 ACF 备份，共删除 {removed} 个文件。");
+        LoadBackups();
+        ShowInfo("备份已清理", $"已删除 {removed} 个备份文件。", InfoBarSeverity.Success);
     }
 
     private void AutoDetectInstall_Click(object sender, RoutedEventArgs e)

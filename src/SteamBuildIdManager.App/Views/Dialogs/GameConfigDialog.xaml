@@ -6,7 +6,7 @@
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     mc:Ignorable="d"
-    Title="新建 Steam 配置"
+    Title="添加 Steam 游戏"
     PrimaryButtonText="保存并写入 ACF"
     CloseButtonText="取消"
     DefaultButton="Primary"
@@ -14,19 +14,73 @@
     MaxWidth="920"
     PrimaryButtonClick="OnPrimaryButtonClick">
 
-    <ScrollViewer MaxHeight="620" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <ContentDialog.Resources>
+        <Style x:Key="StretchListViewItem" TargetType="ListViewItem">
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="MinHeight" Value="0"/>
+        </Style>
+    </ContentDialog.Resources>
+
+    <ScrollViewer MaxHeight="640" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel Width="740" Spacing="12">
+            <TextBlock Text="1. 查找游戏" FontSize="14" FontWeight="SemiBold"/>
 
             <Grid ColumnSpacing="8">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <TextBox x:Name="AppIdBox" Header="AppID" PlaceholderText="例如 123456"
+                <TextBox x:Name="SearchBox" Header="搜索游戏"
+                         PlaceholderText="输入游戏名称、AppID、Steam 商店链接或 steam:// 链接"
+                         KeyDown="SearchBox_KeyDown"/>
+                <Button x:Name="SearchButton" Grid.Column="1" Content="搜索"
+                        VerticalAlignment="Bottom" Click="Search_Click"/>
+            </Grid>
+
+            <Border x:Name="SearchResultsBorder" Visibility="Collapsed"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1" CornerRadius="6"
+                    Background="{ThemeResource LayerFillColorAltBrush}">
+                <ListView x:Name="SearchResultsList" MaxHeight="190" SelectionMode="None"
+                          IsItemClickEnabled="True" ItemClick="SearchResult_ItemClick"
+                          ItemContainerStyle="{StaticResource StretchListViewItem}">
+                    <ListView.ItemTemplate>
+                        <DataTemplate>
+                            <Grid ColumnSpacing="12" Padding="4,2">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="{Binding Name}" FontWeight="SemiBold"
+                                           TextTrimming="CharacterEllipsis"/>
+                                <TextBlock Grid.Column="1" Text="{Binding AppId}" FontFamily="Consolas"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                            </Grid>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+            </Border>
+
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBox x:Name="AppIdBox" Header="AppID（也可直接粘贴商店 / steam:// 链接）"
+                         PlaceholderText="例如 123456"
                          LostFocus="AppIdBox_LostFocus"/>
                 <Button x:Name="FetchButton" Grid.Column="1" Content="获取 Steam 信息"
                         VerticalAlignment="Bottom" Click="Fetch_Click"/>
             </Grid>
+
+            <TextBlock x:Name="SteamHintText" Visibility="Collapsed" FontSize="12" TextWrapping="Wrap"
+                       Foreground="{ThemeResource SystemFillColorCautionBrush}"/>
+
+            <InfoBar x:Name="StatusBar" IsOpen="False" IsClosable="False"/>
+            <InfoBar x:Name="ConflictBar" IsOpen="False" IsClosable="False"/>
+
+            <TextBlock Text="2. 确认写入内容" FontSize="14" FontWeight="SemiBold"/>
 
             <Grid ColumnSpacing="10">
                 <Grid.ColumnDefinitions>
@@ -59,7 +113,7 @@
                     BorderThickness="1" CornerRadius="6" Padding="10">
                 <StackPanel Spacing="4">
                     <TextBlock Text="将写入的 Depot" FontWeight="SemiBold" FontSize="12"/>
-                    <TextBlock x:Name="DepotsText" Text="点击“获取 Steam 信息”后自动填充。"
+                    <TextBlock x:Name="DepotsText" Text="按 AppID 获取信息后自动填充。"
                                TextWrapping="Wrap" FontSize="12"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                 </StackPanel>
@@ -67,6 +121,8 @@
 
             <ComboBox x:Name="LibraryCombo" Header="写入的 Steam 库"
                       HorizontalAlignment="Stretch"/>
+
+            <TextBlock Text="3. 启动命令（可选）" FontSize="14" FontWeight="SemiBold"/>
 
             <Grid ColumnSpacing="8">
                 <Grid.ColumnDefinitions>
@@ -80,8 +136,6 @@
 
             <TextBox x:Name="ArgumentsBox" Header="启动参数（可选）"
                      PlaceholderText="例如 -dx11；无需填写 %command%"/>
-
-            <InfoBar x:Name="StatusBar" IsOpen="False" IsClosable="False"/>
 
             <TextBlock TextWrapping="Wrap" FontSize="12"
                        Foreground="{ThemeResource TextFillColorSecondaryBrush}">

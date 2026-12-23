@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -14,6 +15,7 @@ namespace SteamBuildIdManager.Views.Pages;
 public sealed partial class LibraryPage : Page
 {
     private readonly SettingsService _settingsService = new();
+    private readonly SteamDownloadCleanupService _cleanupService = new();
     private BuildIdUpdateService _updateService = new(new SteamBuildIdProvider());
     private readonly ObservableCollection<ManifestRow> _rows = new();
     private readonly DispatcherQueue _dispatcher = DispatcherQueue.GetForCurrentThread();
@@ -21,8 +23,10 @@ public sealed partial class LibraryPage : Page
 
     private AppSettings _settings = new();
     private IReadOnlyList<AcfManifest> _manifests = Array.Empty<AcfManifest>();
+    private IReadOnlyList<DownloadResidue> _residues = Array.Empty<DownloadResidue>();
     private bool _busy;
     private bool _suppressToggle;
+    private bool _suppressRestartToggle;
 
     public LibraryPage()
     {
@@ -71,7 +75,7 @@ public sealed partial class LibraryPage : Page
         try
         {
             Directory.CreateDirectory(AppPaths.LogDirectory);
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            Process.Start(new ProcessStartInfo
             {
                 FileName = AppPaths.LogDirectory,
                 UseShellExecute = true,
@@ -98,11 +102,15 @@ public sealed partial class LibraryPage : Page
         _suppressToggle = true;
         ShowAllToggle.IsOn = _settings.ShowAllSteamGames;
         _suppressToggle = false;
+        _suppressRestartToggle = true;
+        AutoRestartToggle.IsOn = _settings.AutoRestartSteamAfterWrite;
+        _suppressRestartToggle = false;
 
         var roots = ResolveLibraryRoots(_settings);
         if (roots.Count == 0)
         {
             _manifests = Array.Empty<AcfManifest>();
+            _residues = Array.Empty<DownloadResidue>();
             RebuildRows();
             ShowInfo("未找到 Steam 库",
                 "没有检测到包含 steamapps 的 Steam 库文件夹。请在设置中填写 Steam 安装路径，或手动添加库文件夹。",
@@ -116,8 +124,27 @@ public sealed partial class LibraryPage : Page
         {
             var scan = await Task.Run(() => _updateService.Scan(roots));
             _manifests = scan.Manifests;
+
+            var names = _manifests
+                .Where(manifest => !string.IsNullOrWhiteSpace(manifest.Name))
+                .GroupBy(manifest => manifest.AppId, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.First().Name, StringComparer.Ordinal);
+            try
+            {
+                var cleanupScan = await Task.Run(() => _cleanupService.Scan(roots, names));
+                _residues = cleanupScan.Residues;
+                foreach (var error in cleanupScan.Errors.Take(3))
+                    AppLog.Warning($"下载残留扫描：{error}");
+            }
+            catch (Exception ex)
+            {
+                _residues = Array.Empty<DownloadResidue>();
+                AppLog.Warning("扫描下载残留失败：" + ex.Message);
+            }
+
             RebuildRows();
-            AppLog.Success($"扫描完成：找到 {_manifests.Count} 个 ACF，显示 {_rows.Count} 个配置。");
+            AppLog.Success($"扫描完成：找到 {_manifests.Count} 个 ACF，显示 {_rows.Count} 个配置。" +
+                           (_residues.Count > 0 ? $"发现 {_residues.Count} 项下载残留。" : ""));
 
             if (scan.Errors.Count > 0)
             {
@@ -207,11 +234,17 @@ public sealed partial class LibraryPage : Page
             .ToList();
         if (configured.Count > 0) return configured;
 
-        var installPath = string.IsNullOrWhiteSpace(settings.SteamInstallPath)
-            ? SteamLocator.DetectSteamInstallPath() ?? ""
-            : settings.SteamInstallPath;
+        var installPath = ResolveSteamInstallPath(settings);
         return SteamLocator.DetectLibraryPaths(installPath);
     }
+
+    private static string ResolveSteamInstallPath(AppSettings settings) =>
+        string.IsNullOrWhiteSpace(settings.SteamInstallPath)
+            ? SteamLocator.DetectSteamInstallPath() ?? ""
+            : settings.SteamInstallPath;
+
+    private SteamRestartService CreateSteamService() =>
+        new(ResolveSteamInstallPath(_settings));
 
     private void RebuildRows()
     {
@@ -223,14 +256,15 @@ public sealed partial class LibraryPage : Page
             var row = new ManifestRow(manifest);
             if (previous.TryGetValue(manifest.AppId, out var old) && old.Manifest.BuildId == manifest.BuildId)
                 row.CopyStateFrom(old);
+            row.SetHasDownloadResidue(SteamDownloadCleanupService.HasResidueForAppId(_residues, manifest.AppId));
             _rows.Add(row);
         }
 
         EmptyState.Visibility = _rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         EmptyStateTitle.Text = _settings.ShowAllSteamGames ? "Steam 库中没有 appmanifest" : "没有找到占位配置";
         EmptyStateMessage.Text = _settings.ShowAllSteamGames
-            ? "请确认 Steam 库路径；也可以点击“新建配置”创建占位配置。"
-            : "仅显示 SizeOnDisk 为 0 的占位配置。可开启“显示全部 Steam 游戏”，或点击“新建配置”。";
+            ? "请确认 Steam 库路径；也可以点击“添加游戏”创建占位配置。"
+            : "仅显示 SizeOnDisk 为 0 的占位配置。可开启“显示全部 Steam 游戏”，或点击“添加游戏”。";
         UpdateSummary();
     }
 
@@ -290,6 +324,100 @@ public sealed partial class LibraryPage : Page
         }
     }
 
+    // ── Steam session helpers ─────────────────────────────────────────────
+
+    /// <summary>
+    /// Steam keeps appmanifest state in memory and only re-reads it on startup, so every write
+    /// closes a running Steam first and relaunches it afterwards (when configured or to restore the
+    /// user's original running state).
+    /// </summary>
+    private async Task<(bool Ok, bool WasRunning)> StopSteamForWriteAsync(SteamRestartService steam)
+    {
+        if (!steam.IsRunning()) return (true, false);
+
+        SetBusy(true, "正在退出 Steam…");
+        AppLog.Info("检测到 Steam 正在运行，先请求 Steam 退出，配置写入后会自动重启…");
+        var stop = await steam.ShutdownAsync();
+        if (!stop.Success)
+        {
+            AppLog.Warning(stop.Message);
+            ShowInfo("无法退出 Steam", stop.Message, InfoBarSeverity.Warning);
+            SetBusy(false);
+            return (false, true);
+        }
+
+        AppLog.Success("Steam 已退出，开始写入配置。");
+        return (true, true);
+    }
+
+    /// <summary>Returns the launch message, or null when no launch was attempted.</summary>
+    private async Task<string?> RestartSteamAfterWriteAsync(SteamRestartService steam, bool wasRunning)
+    {
+        if (!wasRunning && !_settings.AutoRestartSteamAfterWrite) return null;
+        if (!steam.HasSteamExecutable)
+        {
+            AppLog.Warning("找不到 steam.exe，未能自动启动 Steam。");
+            return "找不到 steam.exe，未能自动启动 Steam。";
+        }
+
+        SetBusy(true, "正在启动 Steam…");
+        var start = await steam.StartAsync();
+        if (start.Success) AppLog.Success(start.Message);
+        else AppLog.Warning(start.Message);
+        return start.Message;
+    }
+
+    /// <summary>Append the Steam restart outcome to the current InfoBar, or offer a one-click restart.</summary>
+    private void AttachRestartHint(string? restartMessage)
+    {
+        if (!PageInfoBar.IsOpen) return;
+        if (!string.IsNullOrWhiteSpace(restartMessage))
+        {
+            PageInfoBar.Message += "\n" + restartMessage;
+            return;
+        }
+
+        PageInfoBar.Message += "\n配置已变更，需要重启 Steam 后才能生效。";
+        if (PageInfoBar.ActionButton != null) return;
+        var button = new Button { Content = "立即重启 Steam" };
+        button.Click += async (_, _) => await RestartSteamNowAsync();
+        PageInfoBar.ActionButton = button;
+    }
+
+    private async Task RestartSteamNowAsync()
+    {
+        if (_busy) return;
+        _settings = _settingsService.Load();
+        var steam = CreateSteamService();
+        SetBusy(true, "正在重启 Steam…");
+        try
+        {
+            if (!steam.HasSteamExecutable)
+            {
+                ShowInfo("无法重启 Steam", "找不到 steam.exe，请先在设置中配置正确的 Steam 安装路径。",
+                    InfoBarSeverity.Warning);
+                return;
+            }
+
+            AppLog.Info("正在重启 Steam…");
+            var result = await steam.RestartAsync();
+            AppLog.Info(result.Message);
+            ShowInfo(result.Success ? "Steam 已重启" : "重启 Steam 失败", result.Message,
+                result.Success ? InfoBarSeverity.Success : InfoBarSeverity.Warning);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("重启 Steam 失败", ex);
+            ShowInfo("重启 Steam 失败", ex.Message, InfoBarSeverity.Error);
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+    }
+
+    // ── Update flow ───────────────────────────────────────────────────────
+
     private async Task UpdateRowsAsync(IReadOnlyList<ManifestRow> rows)
     {
         if (_busy) return;
@@ -300,7 +428,13 @@ public sealed partial class LibraryPage : Page
             return;
         }
 
-        if (!await ConfirmUpdateAsync(targets)) return;
+        _settings = _settingsService.Load();
+        var steam = CreateSteamService();
+        var steamRunning = steam.IsRunning();
+        if (!await ConfirmUpdateAsync(targets, steamRunning)) return;
+
+        var stopped = await StopSteamForWriteAsync(steam);
+        if (!stopped.Ok) return;
 
         SetBusy(true, $"正在同步 {targets.Count} 个配置…");
         AppLog.Info($"开始同步 {targets.Count} 个配置（BuildID + Depot Manifest + StateFlags）。");
@@ -353,101 +487,195 @@ public sealed partial class LibraryPage : Page
             SetBusy(false);
             UpdateSummary();
         }
+
+        var restartMessage = await RestartSteamAfterWriteAsync(steam, stopped.WasRunning);
+        AttachRestartHint(restartMessage);
+        SetBusy(false);
     }
 
     /// <summary>Append the data source and timestamp so stale-source rows are explainable.</summary>
     private static string SourceSuffix(BuildIdCheckResult result) =>
         string.IsNullOrWhiteSpace(result.Source) ? "" : $"（来源：{result.Source}）";
 
-    private async Task<bool> ConfirmUpdateAsync(IReadOnlyList<ManifestRow> targets)
+    private async Task<bool> ConfirmUpdateAsync(IReadOnlyList<ManifestRow> targets, bool steamRunning)
     {
-        var running = SteamProcess.IsRunning();
         var message = $"将同步 {targets.Count} 个配置到公开分支：\n" +
                       string.Join("\n", targets.Take(6).Select(row =>
                           $"· {row.Name}（{row.AppId}）→ BuildID {row.LatestBuildId}")) +
                       (targets.Count > 6 ? $"\n…另有 {targets.Count - 6} 个" : "") +
                       "\n\n会一并完成：BuildID 同步、Depot Manifest 更新、清除 StateFlags 的“需要更新”标记。" +
                       "\n更新前会自动备份原 ACF。";
-        if (running)
-            message += "\n\n警告：Steam 正在运行。请先完全退出 Steam 再更新，否则客户端会用内存中的旧状态覆盖本次修改。";
+        if (steamRunning)
+            message += "\n\n检测到 Steam 正在运行：开始更新前会先退出 Steam，更新完成后" +
+                       (_settings.AutoRestartSteamAfterWrite ? "自动重启" : "重新启动") +
+                       " Steam 使新配置生效。";
+        else if (_settings.AutoRestartSteamAfterWrite)
+            message += "\n\n更新完成后将自动启动 Steam 使新配置生效。";
+        else
+            message += "\n\n更新完成后需要重启 Steam 才能生效（可在更新完成后的提示条中一键重启）。";
 
         var dialog = new ContentDialog
         {
-            Title = running ? "Steam 正在运行，仍要更新吗？" : "确认同步 Steam 配置",
+            Title = steamRunning ? "Steam 正在运行，将退出后更新" : "确认同步 Steam 配置",
             Content = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap },
             PrimaryButtonText = "开始更新",
             CloseButtonText = "取消",
-            DefaultButton = running ? ContentDialogButton.Close : ContentDialogButton.Primary,
+            DefaultButton = ContentDialogButton.Primary,
             XamlRoot = XamlRoot,
         };
         return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
 
-    private void SetBusy(bool busy, string? text = null)
-    {
-        _busy = busy;
-        BusyRing.IsActive = busy;
-        BusyText.Text = busy ? text ?? "" : "";
-        CheckButton.IsEnabled = !busy;
-        AddButton.IsEnabled = !busy;
-        SettingsButton.IsEnabled = !busy;
-        ShowAllToggle.IsEnabled = !busy;
-        UpdateSummary();
-    }
+    // ── Per-row actions ───────────────────────────────────────────────────
 
-    private void UpdateSummary()
-    {
-        var updates = _rows.Count(row => row.CanUpdate);
-        var errors = _rows.Count(row => row.State == BuildIdState.Error);
-        SummaryText.Text = $"共 {_rows.Count} 个配置 · {updates} 个待更新" + (errors > 0 ? $" · {errors} 个失败" : "");
-        if (!_busy) UpdateAllButton.IsEnabled = updates > 0;
-    }
-
-    private void ShowInfo(string title, string message, InfoBarSeverity severity)
-    {
-        PageInfoBar.Title = title;
-        PageInfoBar.Message = message;
-        PageInfoBar.Severity = severity;
-        PageInfoBar.IsOpen = true;
-    }
-
-    private void OpenSettings()
-    {
-        if (App.MainWindow is MainWindow window) window.NavigateToSettings();
-    }
-
-    private async Task ShowSetupRequiredAsync()
-    {
-        var dialog = new ContentDialog
-        {
-            Title = "需要先配置 Steam",
-            Content = new TextBlock
-            {
-                Text = "请先在设置中填写 Steam 安装路径、Steam 库文件夹和 SteamID64，再新建配置。",
-                TextWrapping = TextWrapping.Wrap,
-            },
-            PrimaryButtonText = "打开设置",
-            CloseButtonText = "取消",
-            XamlRoot = XamlRoot,
-        };
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary) OpenSettings();
-    }
-
-    private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshAsync(autoCheck: false);
-
-    private async void Check_Click(object sender, RoutedEventArgs e) => await RunCheckAsync(forceRefresh: true, onlyUnknown: false);
-
-    private async void UpdateAll_Click(object sender, RoutedEventArgs e) =>
-        await UpdateRowsAsync(_rows.Where(row => row.CanUpdate).ToList());
-
-    private async void UpdateRow_Click(object sender, RoutedEventArgs e)
+    private void OpenLocationRow_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { DataContext: ManifestRow row }) return;
-        await UpdateRowsAsync(new[] { row });
+        var path = row.Manifest.FilePath;
+        try
+        {
+            if (!File.Exists(path))
+            {
+                ShowInfo("文件不存在", "该 ACF 文件已不存在，请刷新列表。", InfoBarSeverity.Warning);
+                return;
+            }
+
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                Arguments = $"/select,\"{path}\"",
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            ShowInfo("无法打开文件位置", ex.Message, InfoBarSeverity.Warning);
+        }
+    }
+
+    private async void DeleteRow_Click(object sender, RoutedEventArgs e)
+    {
+        if (_busy) return;
+        if (sender is not FrameworkElement { DataContext: ManifestRow row }) return;
+        _settings = _settingsService.Load();
+        var manifest = row.Manifest;
+        var isPlaceholder = manifest.LooksLikePlaceholder;
+        var steam = CreateSteamService();
+        var steamRunning = steam.IsRunning();
+
+        var stack = new StackPanel { Spacing = 10 };
+        stack.Children.Add(new TextBlock
+        {
+            Text = $"将删除 {manifest.Name}（AppID {manifest.AppId}）的 Steam 配置：\n{manifest.FilePath}",
+            TextWrapping = TextWrapping.Wrap,
+        });
+
+        var backupCheck = new CheckBox
+        {
+            Content = "删除前备份原 ACF 到本地备份目录",
+            IsChecked = true,
+        };
+        stack.Children.Add(backupCheck);
+
+        var placeholderCheck = new CheckBox
+        {
+            Content = "同时删除 0 字节占位文件与空游戏目录",
+            IsChecked = true,
+            Visibility = isPlaceholder ? Visibility.Visible : Visibility.Collapsed,
+        };
+        stack.Children.Add(placeholderCheck);
+
+        if (isPlaceholder)
+        {
+            stack.Children.Add(new TextBlock
+            {
+                Text = $"仅当 steamapps\\common\\{manifest.InstallDirectory} 中所有文件都是 0 字节时，才会删除占位文件和空目录。",
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+            });
+        }
+        else
+        {
+            stack.Children.Add(new TextBlock
+            {
+                Text = $"警告：这是真实安装的游戏（{manifest.SizeOnDiskDisplay}）。只会删除 ACF 配置，不会删除游戏文件；" +
+                       "删除后 Steam 会视为未安装，可通过验证完整性重新识别。",
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+            });
+        }
+
+        if (steamRunning)
+        {
+            stack.Children.Add(new TextBlock
+            {
+                Text = "Steam 正在运行：删除前会先退出 Steam，删除完成后会自动重新启动。",
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+            });
+        }
+
+        var dialog = new ContentDialog
+        {
+            Title = "删除 Steam 配置",
+            Content = stack,
+            PrimaryButtonText = "删除配置",
+            CloseButtonText = "取消",
+            DefaultButton = isPlaceholder && !steamRunning ? ContentDialogButton.Primary : ContentDialogButton.Close,
+            XamlRoot = XamlRoot,
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+
+        var stopped = await StopSteamForWriteAsync(steam);
+        if (!stopped.Ok) return;
+
+        SetBusy(true, "正在删除配置…");
+        ConfigDeleteResult? result = null;
+        string? errorMessage = null;
+        var options = new ConfigDeleteOptions(
+            DeletePlaceholderFiles: placeholderCheck.IsChecked == true,
+            CreateBackup: backupCheck.IsChecked == true);
+        try
+        {
+            result = await new GameConfigDeletionService().DeleteAsync(manifest, options);
+            AppLog.Success($"已删除配置：{manifest.Name}（{manifest.AppId}）" +
+                           (result.BackupPath == null ? "（未备份）" : $"，备份：{result.BackupPath}"));
+            foreach (var message in result.Messages) AppLog.Warning($"删除 {manifest.AppId}：{message}");
+        }
+        catch (Exception ex)
+        {
+            errorMessage = ex.Message;
+            AppLog.Error($"删除 {manifest.AppId} 失败", ex);
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+
+        if (errorMessage != null)
+        {
+            ShowInfo("删除失败", errorMessage, InfoBarSeverity.Error);
+        }
+        else if (result != null)
+        {
+            await RefreshAsync(autoCheck: false);
+            var details = new List<string> { $"已删除 ACF：{manifest.FilePath}" };
+            details.Add(result.BackupPath == null ? "未创建备份。" : $"ACF 备份：{result.BackupPath}");
+            if (result.PlaceholderFilesDeleted) details.Add("已删除 0 字节占位文件。");
+            if (result.GameDirectoryRemoved) details.Add("已删除空的游戏目录。");
+            details.AddRange(result.Messages);
+            ShowInfo("配置已删除", string.Join("\n", details),
+                result.Messages.Count > 0 ? InfoBarSeverity.Warning : InfoBarSeverity.Success);
+        }
+
+        var restartMessage = await RestartSteamAfterWriteAsync(steam, stopped.WasRunning);
+        AttachRestartHint(restartMessage);
+        SetBusy(false);
     }
 
     private async void RebuildRow_Click(object sender, RoutedEventArgs e)
     {
+        if (_busy) return;
         if (sender is not FrameworkElement { DataContext: ManifestRow row }) return;
         _settings = _settingsService.Load();
         var roots = ResolveLibraryRoots(_settings);
@@ -457,27 +685,102 @@ public sealed partial class LibraryPage : Page
             return;
         }
 
+        if (!row.Manifest.LooksLikePlaceholder)
+        {
+            var warning = new ContentDialog
+            {
+                Title = "重建真实安装的配置？",
+                Content = new TextBlock
+                {
+                    Text = $"AppID {row.Manifest.AppId} 是真实安装的游戏配置（{row.Manifest.SizeOnDiskDisplay}）。" +
+                           "重建会覆盖它的 appmanifest，可能导致 Steam 无法识别已安装的游戏文件。\n\n" +
+                           "覆盖前会自动备份原 ACF，但请确认这是你想要的操作。",
+                    TextWrapping = TextWrapping.Wrap,
+                },
+                PrimaryButtonText = "继续重建",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = XamlRoot,
+            };
+            if (await warning.ShowAsync() != ContentDialogResult.Primary) return;
+        }
+
         var dialog = new GameConfigDialog(_settings, roots, row.Manifest) { XamlRoot = XamlRoot };
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary && dialog.SavedResult is { } saved)
-            await OnConfigSavedAsync(saved);
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary && dialog.Request is { } request)
+            await WriteConfigAsync(request);
     }
 
     private async void Add_Click(object sender, RoutedEventArgs e)
     {
+        if (_busy) return;
         _settings = _settingsService.Load();
         if (string.IsNullOrWhiteSpace(_settings.SteamInstallPath))
             _settings.SteamInstallPath = SteamLocator.DetectSteamInstallPath() ?? "";
         var roots = ResolveLibraryRoots(_settings);
-        if (roots.Count == 0 || string.IsNullOrWhiteSpace(_settings.SteamId)
-            || !File.Exists(Path.Combine(_settings.SteamInstallPath, "steam.exe")))
+        var hasSteamExe = !string.IsNullOrWhiteSpace(_settings.SteamInstallPath)
+                          && File.Exists(Path.Combine(_settings.SteamInstallPath, "steam.exe"));
+        if (roots.Count > 0 && hasSteamExe) TryAutoFillSteamId(_settings);
+        if (roots.Count == 0 || string.IsNullOrWhiteSpace(_settings.SteamId) || !hasSteamExe)
         {
             await ShowSetupRequiredAsync();
             return;
         }
 
         var dialog = new GameConfigDialog(_settings, roots) { XamlRoot = XamlRoot };
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary && dialog.SavedResult is { } saved)
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary && dialog.Request is { } request)
+            await WriteConfigAsync(request);
+    }
+
+    private void TryAutoFillSteamId(AppSettings settings)
+    {
+        if (!string.IsNullOrWhiteSpace(settings.SteamId) || string.IsNullOrWhiteSpace(settings.SteamInstallPath)) return;
+        try
+        {
+            var user = new SteamLoginUsersService().Read(settings.SteamInstallPath).FirstOrDefault();
+            if (user == null || string.IsNullOrWhiteSpace(user.SteamId64)) return;
+            settings.SteamId = user.SteamId64;
+            _settingsService.Update(current => current.SteamId = user.SteamId64);
+            AppLog.Info($"已从本地 Steam 账号自动填充 SteamID64（{user.DisplayName}）。");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warning("自动读取 SteamID64 失败：" + ex.Message);
+        }
+    }
+
+    /// <summary>Write one validated config request using the shared Steam session flow.</summary>
+    private async Task WriteConfigAsync(GameConfigRequest request)
+    {
+        _settings = _settingsService.Load();
+        var steam = CreateSteamService();
+        var stopped = await StopSteamForWriteAsync(steam);
+        if (!stopped.Ok) return;
+
+        SetBusy(true, "正在写入 ACF…");
+        GameConfigWriteResult? saved = null;
+        string? errorMessage = null;
+        try
+        {
+            saved = await new GameConfigService().WriteAsync(request);
+        }
+        catch (Exception ex)
+        {
+            errorMessage = ex.Message;
+            AppLog.Error($"写入 AppID {request.AppId} 的配置失败", ex);
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+
+        if (errorMessage != null)
+            ShowInfo("创建失败", errorMessage, InfoBarSeverity.Error);
+        else if (saved != null)
             await OnConfigSavedAsync(saved);
+
+        var restartMessage = await RestartSteamAfterWriteAsync(steam, stopped.WasRunning);
+        AttachRestartHint(restartMessage);
+        SetBusy(false);
     }
 
     private async Task OnConfigSavedAsync(GameConfigWriteResult saved)
@@ -513,6 +816,223 @@ public sealed partial class LibraryPage : Page
         }
     }
 
+    // ── Download residue cleanup ──────────────────────────────────────────
+
+    private async void Cleanup_Click(object sender, RoutedEventArgs e) => await OpenCleanupDialogAsync(null);
+
+    private async void CleanupRow_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: ManifestRow row }) return;
+        await OpenCleanupDialogAsync(row.AppId);
+    }
+
+    private async Task OpenCleanupDialogAsync(string? onlyAppId)
+    {
+        if (_busy) return;
+        _settings = _settingsService.Load();
+        var roots = ResolveLibraryRoots(_settings);
+        if (roots.Count == 0)
+        {
+            await ShowSetupRequiredAsync();
+            return;
+        }
+
+        // Refresh the scan so the dialog works from current on-disk state.
+        var names = _manifests
+            .Where(manifest => !string.IsNullOrWhiteSpace(manifest.Name))
+            .GroupBy(manifest => manifest.AppId, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.First().Name, StringComparer.Ordinal);
+        SetBusy(true, "正在扫描下载残留…");
+        DownloadCleanupScanResult scan;
+        try
+        {
+            scan = await Task.Run(() => _cleanupService.Scan(roots, names));
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("扫描下载残留失败", ex);
+            ShowInfo("扫描下载残留失败", ex.Message, InfoBarSeverity.Error);
+            return;
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+
+        _residues = scan.Residues;
+        foreach (var row in _rows)
+            row.SetHasDownloadResidue(SteamDownloadCleanupService.HasResidueForAppId(_residues, row.AppId));
+
+        var residues = string.IsNullOrWhiteSpace(onlyAppId)
+            ? scan.Residues
+            : scan.Residues.Where(residue => string.Equals(residue.AppId, onlyAppId, StringComparison.Ordinal)).ToList();
+        var repairCandidates = _manifests
+            .Where(manifest => manifest.NeedsStateRepair
+                               && (string.IsNullOrWhiteSpace(onlyAppId)
+                                   || string.Equals(manifest.AppId, onlyAppId, StringComparison.Ordinal)))
+            .ToList();
+
+        if (residues.Count == 0 && repairCandidates.Count == 0)
+        {
+            ShowInfo("没有下载残留",
+                string.IsNullOrWhiteSpace(onlyAppId)
+                    ? "没有发现 steamapps\\downloading 或 steamapps\\temp 中的残留文件，ACF 下载状态也正常。"
+                    : $"AppID {onlyAppId} 没有下载残留，ACF 下载状态也正常。",
+                InfoBarSeverity.Informational);
+            return;
+        }
+
+        var steam = CreateSteamService();
+        var steamRunning = steam.IsRunning();
+        var dialog = new DownloadCleanupDialog(residues, repairCandidates, steamRunning) { XamlRoot = XamlRoot };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary || !dialog.Confirmed) return;
+
+        var stopped = await StopSteamForWriteAsync(steam);
+        if (!stopped.Ok) return;
+
+        SetBusy(true, "正在清理下载残留…");
+        DownloadCleanupResult? cleanup = null;
+        var repaired = new List<string>();
+        var failures = new List<string>();
+        string? errorMessage = null;
+        try
+        {
+            if (dialog.SelectedResidues.Count > 0)
+            {
+                cleanup = await _cleanupService.DeleteAsync(dialog.SelectedResidues);
+                failures.AddRange(cleanup.Failures);
+                AppLog.Success($"下载残留清理完成：删除 {cleanup.DeletedCount} 项，释放 " +
+                               $"{SteamDownloadCleanupService.FormatBytes(cleanup.FreedBytes)}" +
+                               (cleanup.HasFailures ? $"，{cleanup.Failures.Count} 项失败。" : "。"));
+                foreach (var failure in cleanup.Failures)
+                    AppLog.Warning($"清理失败：{failure}");
+            }
+
+            foreach (var manifest in dialog.RepairTargets)
+            {
+                try
+                {
+                    var repair = await _cleanupService.RepairManifestStateAsync(manifest);
+                    repaired.Add(string.IsNullOrWhiteSpace(manifest.Name)
+                        ? $"AppID {manifest.AppId}"
+                        : $"{manifest.Name}（{manifest.AppId}）");
+                    AppLog.Success($"已复位 {manifest.Name}（{manifest.AppId}）的 ACF 下载状态，保留 BuildID {repair.UpdatedManifest.BuildId}" +
+                                   (repair.Write.BackupPath == null ? "。" : $"，备份：{repair.Write.BackupPath}"));
+                }
+                catch (Exception ex)
+                {
+                    failures.Add($"{manifest.Name}（{manifest.AppId}）：{ex.Message}");
+                    AppLog.Warning($"复位 {manifest.AppId} 的下载状态失败：{ex.Message}");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            errorMessage = ex.Message;
+            AppLog.Error("清理下载残留失败", ex);
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+
+        if (errorMessage != null)
+        {
+            ShowInfo("清理失败", errorMessage, InfoBarSeverity.Error);
+        }
+        else
+        {
+            await RefreshAsync(autoCheck: false);
+            var lines = new List<string>();
+            if (cleanup != null)
+                lines.Add($"已删除 {cleanup.DeletedCount} 项下载残留，释放 {SteamDownloadCleanupService.FormatBytes(cleanup.FreedBytes)}。");
+            if (repaired.Count > 0)
+                lines.Add("已复位 ACF 下载状态：" + string.Join("、", repaired));
+            if (failures.Count > 0)
+            {
+                lines.Add($"{failures.Count} 项失败：");
+                lines.AddRange(failures.Take(4));
+                lines.Add("如提示拒绝访问，可在设置中开启“以管理员身份启动”后重试。");
+            }
+
+            ShowInfo(failures.Count > 0 ? "清理完成（部分失败）" : "清理完成",
+                lines.Count > 0 ? string.Join("\n", lines) : "没有需要处理的项目。",
+                failures.Count > 0 ? InfoBarSeverity.Warning : InfoBarSeverity.Success);
+        }
+
+        var restartMessage = await RestartSteamAfterWriteAsync(steam, stopped.WasRunning);
+        AttachRestartHint(restartMessage);
+        SetBusy(false);
+    }
+
+    private void SetBusy(bool busy, string? text = null)
+    {
+        _busy = busy;
+        BusyRing.IsActive = busy;
+        BusyText.Text = busy ? text ?? "" : "";
+        CheckButton.IsEnabled = !busy;
+        AddButton.IsEnabled = !busy;
+        CleanupButton.IsEnabled = !busy;
+        InfoButton.IsEnabled = !busy;
+        SettingsButton.IsEnabled = !busy;
+        ShowAllToggle.IsEnabled = !busy;
+        AutoRestartToggle.IsEnabled = !busy;
+        UpdateSummary();
+    }
+
+    private void UpdateSummary()
+    {
+        var updates = _rows.Count(row => row.CanUpdate);
+        var errors = _rows.Count(row => row.State == BuildIdState.Error);
+        SummaryText.Text = $"共 {_rows.Count} 个配置 · {updates} 个待更新" + (errors > 0 ? $" · {errors} 个失败" : "");
+        if (!_busy) UpdateAllButton.IsEnabled = updates > 0;
+        CleanupButton.Content = _residues.Count > 0 ? $"清理下载残留（{_residues.Count}）" : "清理下载残留";
+    }
+
+    private void ShowInfo(string title, string message, InfoBarSeverity severity)
+    {
+        PageInfoBar.ActionButton = null;
+        PageInfoBar.Title = title;
+        PageInfoBar.Message = message;
+        PageInfoBar.Severity = severity;
+        PageInfoBar.IsOpen = true;
+    }
+
+    private void OpenSettings()
+    {
+        if (App.MainWindow is MainWindow window) window.NavigateToSettings();
+    }
+
+    private async Task ShowSetupRequiredAsync()
+    {
+        var dialog = new ContentDialog
+        {
+            Title = "需要先配置 Steam",
+            Content = new TextBlock
+            {
+                Text = "请先在设置中填写 Steam 安装路径、Steam 库文件夹和 SteamID64，再添加配置。",
+                TextWrapping = TextWrapping.Wrap,
+            },
+            PrimaryButtonText = "打开设置",
+            CloseButtonText = "取消",
+            XamlRoot = XamlRoot,
+        };
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary) OpenSettings();
+    }
+
+    private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshAsync(autoCheck: false);
+
+    private async void Check_Click(object sender, RoutedEventArgs e) => await RunCheckAsync(forceRefresh: true, onlyUnknown: false);
+
+    private async void UpdateAll_Click(object sender, RoutedEventArgs e) =>
+        await UpdateRowsAsync(_rows.Where(row => row.CanUpdate).ToList());
+
+    private async void UpdateRow_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: ManifestRow row }) return;
+        await UpdateRowsAsync(new[] { row });
+    }
+
     private void Settings_Click(object sender, RoutedEventArgs e) => OpenSettings();
 
     private async void GameInfo_Click(object sender, RoutedEventArgs e)
@@ -532,9 +1052,11 @@ public sealed partial class LibraryPage : Page
         if (string.IsNullOrWhiteSpace(_settings.SteamInstallPath))
             _settings.SteamInstallPath = SteamLocator.DetectSteamInstallPath() ?? "";
         var roots = ResolveLibraryRoots(_settings);
+        var hasSteamExe = !string.IsNullOrWhiteSpace(_settings.SteamInstallPath)
+                          && File.Exists(Path.Combine(_settings.SteamInstallPath, "steam.exe"));
+        if (roots.Count > 0 && hasSteamExe) TryAutoFillSteamId(_settings);
 
-        if (roots.Count == 0 || string.IsNullOrWhiteSpace(_settings.SteamId)
-            || !File.Exists(Path.Combine(_settings.SteamInstallPath, "steam.exe")))
+        if (roots.Count == 0 || string.IsNullOrWhiteSpace(_settings.SteamId) || !hasSteamExe)
         {
             await ShowSetupRequiredAsync();
             return;
@@ -543,8 +1065,18 @@ public sealed partial class LibraryPage : Page
         if (roots.Count > 1)
         {
             var picker = new GameConfigDialog(_settings, roots, existing: null, preset: preset) { XamlRoot = XamlRoot };
-            if (await picker.ShowAsync() == ContentDialogResult.Primary && picker.SavedResult is { } saved)
-                await OnConfigSavedAsync(saved);
+            if (await picker.ShowAsync() == ContentDialogResult.Primary && picker.Request is { } picked)
+                await WriteConfigAsync(picked);
+            return;
+        }
+
+        var existing = GameConfigService.FindExistingConfig(preset.AppId, roots);
+        if (existing is { LooksLikePlaceholder: false })
+        {
+            ShowInfo("已有真实安装配置",
+                $"AppID {preset.AppId} 已存在真实安装的游戏配置（{existing.FilePath}），不能用添加流程覆盖。" +
+                "请在列表中开启“显示全部 Steam 游戏”后使用该行的“重建”。",
+                InfoBarSeverity.Warning);
             return;
         }
 
@@ -574,17 +1106,8 @@ public sealed partial class LibraryPage : Page
             return;
         }
 
-        try
-        {
-            AppLog.Info($"正在根据查询结果自动创建 AppID {preset.AppId} 的配置。");
-            var result = await new GameConfigService().WriteAsync(request);
-            await OnConfigSavedAsync(result);
-        }
-        catch (Exception ex)
-        {
-            AppLog.Error($"自动创建 AppID {preset.AppId} 的配置失败", ex);
-            ShowInfo("创建失败", ex.Message, InfoBarSeverity.Error);
-        }
+        AppLog.Info($"正在根据查询结果自动创建 AppID {preset.AppId} 的配置。");
+        await WriteConfigAsync(request);
     }
 
     private async void ShowAll_Toggled(object sender, RoutedEventArgs e)
@@ -596,5 +1119,16 @@ public sealed partial class LibraryPage : Page
         RebuildRows();
         if (showAll && _rows.Any(row => row.State == BuildIdState.Unknown))
             await RunCheckAsync(forceRefresh: false, onlyUnknown: true);
+    }
+
+    private void AutoRestart_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_suppressRestartToggle) return;
+        var enabled = AutoRestartToggle.IsOn;
+        _settingsService.Update(settings => settings.AutoRestartSteamAfterWrite = enabled);
+        _settings.AutoRestartSteamAfterWrite = enabled;
+        AppLog.Info(enabled
+            ? "已开启：写入配置后自动重启 Steam。"
+            : "已关闭：写入配置后不自动重启 Steam（可随时点击提示条或设置页中的“立即重启 Steam”）。");
     }
 }

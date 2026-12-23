@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using SteamBuildIdManager.Core.Models;
 
@@ -72,8 +74,15 @@ public static class AcfDocument
             DepotManifests: ReadDepotManifests(content),
             DownloadType: ReadString(content, "DownloadType") ?? "",
             PendingBytes: pendingBytes,
-            StagingSize: stagingSize);
+            StagingSize: stagingSize)
+        {
+            ContentHash = ComputeContentHash(content),
+        };
     }
+
+    /// <summary>Stable fingerprint of the exact ACF text read from disk; used to refuse overwriting later edits.</summary>
+    public static string ComputeContentHash(string content) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(content)));
 
     public static bool TryParse(string filePath, string libraryPath, string content,
         out AcfManifest? manifest, out string error)

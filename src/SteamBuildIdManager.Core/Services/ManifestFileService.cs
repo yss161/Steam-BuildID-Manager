@@ -83,6 +83,165 @@ public sealed class ManifestFileService
         return new(true, backupPath, CleanupBackups(normalizedAppId), previousBuildId, newBuildId);
     }
 
+    /// <summary>
+    /// Optionally back up an appmanifest and then delete it. The backup is written first, so a
+    /// failed backup never loses the configuration.
+    /// </summary>
+    public async Task<ManifestDeleteResult> BackupAndDeleteAsync(
+        string targetPath,
+        string appId,
+        string previousBuildId = "",
+        bool createBackup = true,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetPath);
+        if (!SteamAppInfoService.TryNormalizeAppId(appId, out var normalizedAppId))
+            throw new ArgumentException("AppID 必须为有效的正整数。", nameof(appId));
+
+        ValidateAppManifestPath(targetPath, normalizedAppId);
+        if (!File.Exists(targetPath))
+            throw new FileNotFoundException("ACF 文件不存在，可能已被删除，请刷新列表。", targetPath);
+
+        string? backupPath = null;
+        if (createBackup)
+        {
+            var now = _utcNow();
+            var backupDirectory = Path.Combine(_backupRoot, normalizedAppId);
+            Directory.CreateDirectory(backupDirectory);
+            var baseName = $"appmanifest_{normalizedAppId}_deleted_{now:yyyyMMdd-HHmmssfff}";
+            backupPath = Path.Combine(backupDirectory, baseName + ".acf");
+            for (var suffix = 1; File.Exists(backupPath); suffix++)
+                backupPath = Path.Combine(backupDirectory, $"{baseName}-{suffix}.acf");
+            File.Copy(targetPath, backupPath, overwrite: false);
+            File.SetCreationTimeUtc(backupPath, now.UtcDateTime);
+            File.SetLastWriteTimeUtc(backupPath, now.UtcDateTime);
+            CleanupBackups(normalizedAppId);
+        }
+
+        await Task.Run(() => File.Delete(targetPath), cancellationToken).ConfigureAwait(false);
+        return new ManifestDeleteResult(true, backupPath, !createBackup);
+    }
+
+    /// <summary>All backup files under the backup root, newest first.</summary>
+    public IReadOnlyList<ManifestBackupInfo> ListBackups()
+    {
+        if (!Directory.Exists(_backupRoot)) return Array.Empty<ManifestBackupInfo>();
+        var result = new List<ManifestBackupInfo>();
+        try
+        {
+            foreach (var directory in Directory.EnumerateDirectories(_backupRoot))
+            {
+                var appId = Path.GetFileName(directory);
+                if (!SteamAppInfoService.TryNormalizeAppId(appId, out var normalizedAppId)) continue;
+                foreach (var file in Directory.EnumerateFiles(directory, "*.acf"))
+                {
+                    try
+                    {
+                        var info = new FileInfo(file);
+                        result.Add(new ManifestBackupInfo(
+                            normalizedAppId,
+                            info.FullName,
+                            info.Name,
+                            new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero),
+                            info.Length,
+                            info.Name.Contains("_deleted_", StringComparison.OrdinalIgnoreCase)));
+                    }
+                    catch
+                    {
+                        // A file that vanished between enumeration and reading is simply skipped.
+                    }
+                }
+            }
+        }
+        catch
+        {
+            return result;
+        }
+
+        return result
+            .OrderByDescending(item => item.CreatedAt)
+            .ThenByDescending(item => item.FileName, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    /// <summary>Restore a backup over the current appmanifest (the current file is backed up first).</summary>
+    public async Task<ManifestWriteResult> RestoreBackupAsync(ManifestBackupInfo backup, string targetPath,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(backup);
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetPath);
+        if (!File.Exists(backup.FilePath))
+            throw new FileNotFoundException("备份文件不存在。", backup.FilePath);
+        if (!SteamAppInfoService.TryNormalizeAppId(backup.AppId, out var normalizedAppId))
+            throw new ArgumentException("备份的 AppID 无效。", nameof(backup));
+
+        var content = await File.ReadAllTextAsync(backup.FilePath, cancellationToken).ConfigureAwait(false);
+        var restored = AcfDocument.Parse(backup.FilePath, Path.GetDirectoryName(Path.GetDirectoryName(targetPath)) ?? "",
+            content);
+        if (!string.Equals(restored.AppId, normalizedAppId, StringComparison.Ordinal))
+            throw new InvalidOperationException("备份内容与 AppID 不一致，无法还原。");
+
+        var previousBuildId = "";
+        if (File.Exists(targetPath))
+        {
+            try
+            {
+                previousBuildId = AcfDocument.ReadString(
+                    await File.ReadAllTextAsync(targetPath, cancellationToken).ConfigureAwait(false), "buildid") ?? "";
+            }
+            catch
+            {
+                previousBuildId = "";
+            }
+        }
+
+        return await WriteWithBackupAsync(targetPath, content, normalizedAppId, previousBuildId, restored.BuildId,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Remove every backup file and empty AppID folder. Returns the number of deleted files.</summary>
+    public int DeleteAllBackups()
+    {
+        if (!Directory.Exists(_backupRoot)) return 0;
+        var removed = 0;
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(_backupRoot, "*", SearchOption.AllDirectories))
+                if (TryDelete(new FileInfo(file))) removed++;
+            foreach (var directory in Directory.EnumerateDirectories(_backupRoot)
+                         .OrderByDescending(path => path.Length))
+            {
+                try
+                {
+                    if (!Directory.EnumerateFileSystemEntries(directory).Any()) Directory.Delete(directory);
+                }
+                catch
+                {
+                    // Non-empty or locked folders remain.
+                }
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup: the deleted count still reflects what succeeded.
+        }
+
+        return removed;
+    }
+
+    public string BackupDirectoryFor(string appId) => Path.Combine(_backupRoot, appId);
+
+    private static void ValidateAppManifestPath(string targetPath, string normalizedAppId)
+    {
+        var fullPath = Path.GetFullPath(targetPath);
+        var fileName = Path.GetFileName(fullPath);
+        if (!string.Equals(fileName, $"appmanifest_{normalizedAppId}.acf", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("目标文件不是该 AppID 的 appmanifest 文件。");
+        var directoryName = Path.GetFileName(Path.GetDirectoryName(fullPath) ?? "");
+        if (!string.Equals(directoryName, "steamapps", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("目标文件不在 Steam 库的 steamapps 目录中。");
+    }
+
     public int CleanupBackups(string appId)
     {
         var directory = Path.Combine(_backupRoot, appId);

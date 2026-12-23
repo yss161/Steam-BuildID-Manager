@@ -30,6 +30,12 @@ public sealed class AppSettings
     /// <summary>Optional explicit path to steamcmd.exe; empty means auto-detect.</summary>
     public string SteamCmdPath { get; set; } = "";
 
+    /// <summary>
+    /// Start Steam after a config write. Also controls whether Steam is relaunched when it had to
+    /// be closed before writing so the new appmanifest takes effect.
+    /// </summary>
+    public bool AutoRestartSteamAfterWrite { get; set; } = true;
+
     [JsonIgnore]
     public string NormalizedDataSource => DataSourceModes.Normalize(DataSource);
 

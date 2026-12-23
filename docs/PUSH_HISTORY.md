@@ -1,5 +1,13 @@
 # 推送记录
 
+## 2026-12-23 15:57:50 +08:00
+
+1. 推送人员：圆鲨鲨
+2. 目标分支：main
+3. 实现内容：版本升级到 1.10.0；新增删除配置（弹窗可选是否备份 ACF、是否清理占位文件，行内新增「打开位置」按钮定位 appmanifest）、添加游戏支持游戏名/AppID/链接查询（Steam 商店搜索接口 + 本地账号补全 SteamID64）、写入后退出/重启 Steam（设置页可开关并手动重启或退出）、下载残留清理（白名单扫描 `steamapps\downloading` 与 `steamapps\temp`，支持复位 ACF 更新状态）；新增 ACF 内容 SHA-256 校验防止扫描后被改写覆盖、真实游戏防误伤、ACF 备份列表/还原/全部清理管理。
+4. 验证结果：203 项核心回归测试通过（新增 47 项）；App WinUI 3 x64 构建 0 警告 0 错误；自包含 win-x64 发布成功并确认产物包含 `SteamBuildIDManager.exe` 与 `SteamBuildIDManager.pri`；本机未做新对话框的人工 UI 冒烟，也未运行 Inno Setup 打包，安装包由 CI 验证。
+5. 说明：删除配置时真实安装仅移除 ACF，占位清理仅在 `common\<installdir>` 全部为 0 字节文件且无重解析点时执行占位文件与空目录删除；删除备份命名为 `appmanifest_<AppID>_deleted_<时间戳>.acf`，仍受每 AppID 保留 5 份策略约束；「写入后自动重启 Steam」默认开启。
+
 ## 2026-11-11 17:30:00 +08:00
 
 1. 推送人员：圆鲨鲨
@@ -31,11 +39,3 @@
 3. 实现内容：版本升级到 1.9.0；安装器改为与原项目一致的用户级安装（`PrivilegesRequired=lowest`、装到 `%LocalAppData%\Programs`、免 UAC），修复双击安装包报“临时目录没有写入权限”（全机安装时 `{tmp}` 指向 `C:\Windows\Temp`）；新增 `InitializeSetup` 临时目录预检并给出可操作提示；向导改为 Windows 11 现代风格 + 简体中文；新增 `AppMutex`、自动关闭旧版本、过期 WinUI 语言目录清理；CI 冒烟测试改为断言 HKCU 用户级卸载项。
 4. 验证结果：156 项核心回归测试通过；ISCC 编译成功且 `publish\steamcmd\steamcmd.exe` 已打入安装包；本地沙箱无法运行安装器（Setup 初始化即被环境限制，与代码无关），安装/卸载行为改由 CI 静默安装冒烟测试验证，覆盖 exe、PRI、SteamCMD payload 与 HKCU 注册项。
 5. 说明：用户级安装后 `{app}` 位于用户可写范围，但内置 SteamCMD 仍按原设计复制到 `%LocalAppData%\SteamBuildIDManager\steamcmd` 运行；本机 nuget.org 被拦截，本地用华为云镜像还原，CI 走官方源。
-
-## 2026-11-03 20:50:00 +08:00
-
-1. 推送人员：圆鲨鲨
-2. 目标分支：main
-3. 实现内容：版本升级到 1.8.0；把 Valve 官方 SteamCMD 引导程序内置到安装包，安装到 `{app}\steamcmd`；首次检测时自动部署到可写的 `%LocalAppData%\SteamBuildIDManager\steamcmd`（SteamCMD 需自更新，Program Files 不可写），新增 `DeployBundledCopy` 与 `SteamCmdLocator.ResolveOrDeploy`，部署为幂等刷新且失败不中断检测；CI 在打包前抓取 steamcmd.zip 并校验 payload 存在。
-4. 验证结果：156 项核心回归测试通过（新增 6 项，覆盖内置副本部署、整目录复制、幂等刷新、删除与跳过）；本地 ISCC 编译确认 `installer\steamcmd\steamcmd.exe` 被打进安装包；真机验证内置副本部署到临时可写目录成功，版本 02.02.95.35；UI 验证设置页三种状态文案与四个按钮状态正确。
-5. 说明：内置的仅是 Valve 引导程序，SteamCMD 首次运行仍需联网自更新；SteamCMD 版权归 Valve，已附 NOTICE；本机 nuget.org 被拦截，本地用华为云镜像还原，CI 走官方源。

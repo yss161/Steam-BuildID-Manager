@@ -28,6 +28,9 @@ public sealed record AcfManifest(
     private static readonly IReadOnlyDictionary<string, string> EmptyManifests =
         new Dictionary<string, string>();
 
+    /// <summary>SHA-256 of the ACF text recorded at scan time; empty when unknown.</summary>
+    public string ContentHash { get; init; } = "";
+
     /// <summary>
     /// A configuration created by this tool keeps SizeOnDisk at 0 instead of the real
     /// download size. Real Steam installs normally report a non-zero value.

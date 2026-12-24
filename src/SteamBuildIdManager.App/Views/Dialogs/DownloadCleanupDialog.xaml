@@ -6,7 +6,7 @@
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     mc:Ignorable="d"
-    Title="清理下载残留"
+    Title="清理游戏下载缓存"
     PrimaryButtonText="清理所选"
     SecondaryButtonText="全选 / 全不选"
     CloseButtonText="取消"
@@ -74,7 +74,7 @@
 
         <TextBlock x:Name="EmptyText" Visibility="Collapsed" FontSize="13" TextWrapping="Wrap"
                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                   Text="未发现下载残留文件，仅可以复位 ACF 中异常的下载状态。"/>
+                   Text="已添加到本软件的游戏没有下载缓存残留文件，仅可以复位 ACF 中异常的下载状态。"/>
 
         <CheckBox x:Name="RepairCheck"
                   Content="同时复位对应 ACF 的下载状态（清零 BytesToDownload / StagingSize 等，保留 BuildID）"/>
@@ -83,6 +83,6 @@
 
         <TextBlock FontSize="11" TextWrapping="Wrap"
                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                   Text="只清理 steamapps\downloading 与 steamapps\temp 下的残留；不会触碰 steamapps\common 中的游戏文件。复位 ACF 状态前会自动备份；残留文件清理不备份（删除配置时可在弹窗中单独关闭 ACF 备份）。"/>
+                   Text="仅列出已添加到本软件的游戏对应 AppID 的下载缓存（steamapps\downloading 与 steamapps\temp）；其他 Steam 游戏的下载文件不会显示或删除，也不会触碰 steamapps\common 中的游戏文件。复位 ACF 状态前会自动备份；缓存文件清理不备份（删除配置时可在弹窗中单独关闭 ACF 备份）。"/>
     </StackPanel>
 </ContentDialog>

@@ -55,7 +55,8 @@ public sealed class SteamDownloadCleanupService
     }
 
     public DownloadCleanupScanResult Scan(IEnumerable<string> libraryRoots,
-        IReadOnlyDictionary<string, string>? gameNames = null)
+        IReadOnlyDictionary<string, string>? gameNames = null,
+        IReadOnlySet<string>? onlyAppIds = null)
     {
         ArgumentNullException.ThrowIfNull(libraryRoots);
         var residues = new List<DownloadResidue>();
@@ -107,6 +108,8 @@ public sealed class SteamDownloadCleanupService
                         var isDirectory = (attributes & FileAttributes.Directory) != 0;
                         var name = Path.GetFileName(entry);
                         var appId = isDirectory && name.Length > 0 && name.All(char.IsAsciiDigit) ? name : "";
+                        if (onlyAppIds != null && (appId.Length == 0 || !onlyAppIds.Contains(appId)))
+                            continue;
 
                         long bytes;
                         int fileCount;

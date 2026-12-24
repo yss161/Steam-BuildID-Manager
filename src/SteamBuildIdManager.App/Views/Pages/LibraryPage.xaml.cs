@@ -125,13 +125,10 @@ public sealed partial class LibraryPage : Page
             var scan = await Task.Run(() => _updateService.Scan(roots));
             _manifests = scan.Manifests;
 
-            var names = _manifests
-                .Where(manifest => !string.IsNullOrWhiteSpace(manifest.Name))
-                .GroupBy(manifest => manifest.AppId, StringComparer.Ordinal)
-                .ToDictionary(group => group.Key, group => group.First().Name, StringComparer.Ordinal);
+            var (names, addedAppIds) = AddedGameLookup();
             try
             {
-                var cleanupScan = await Task.Run(() => _cleanupService.Scan(roots, names));
+                var cleanupScan = await Task.Run(() => _cleanupService.Scan(roots, names, addedAppIds));
                 _residues = cleanupScan.Residues;
                 foreach (var error in cleanupScan.Errors.Take(3))
                     AppLog.Warning($"下载残留扫描：{error}");
@@ -251,7 +248,7 @@ public sealed partial class LibraryPage : Page
         var previous = _rows.ToDictionary(row => row.AppId, StringComparer.Ordinal);
         _rows.Clear();
 
-        foreach (var manifest in _manifests.Where(m => _settings.ShowAllSteamGames || m.LooksLikePlaceholder))
+        foreach (var manifest in AddedManifests())
         {
             var row = new ManifestRow(manifest);
             if (previous.TryGetValue(manifest.AppId, out var old) && old.Manifest.BuildId == manifest.BuildId)
@@ -838,15 +835,13 @@ public sealed partial class LibraryPage : Page
         }
 
         // Refresh the scan so the dialog works from current on-disk state.
-        var names = _manifests
-            .Where(manifest => !string.IsNullOrWhiteSpace(manifest.Name))
-            .GroupBy(manifest => manifest.AppId, StringComparer.Ordinal)
-            .ToDictionary(group => group.Key, group => group.First().Name, StringComparer.Ordinal);
+        // Only residues belonging to games already added in this app are ever listed or deleted.
+        var (names, addedAppIds) = AddedGameLookup();
         SetBusy(true, "正在扫描下载残留…");
         DownloadCleanupScanResult scan;
         try
         {
-            scan = await Task.Run(() => _cleanupService.Scan(roots, names));
+            scan = await Task.Run(() => _cleanupService.Scan(roots, names, addedAppIds));
         }
         catch (Exception ex)
         {
@@ -867,17 +862,21 @@ public sealed partial class LibraryPage : Page
             ? scan.Residues
             : scan.Residues.Where(residue => string.Equals(residue.AppId, onlyAppId, StringComparison.Ordinal)).ToList();
         var repairCandidates = _manifests
-            .Where(manifest => manifest.NeedsStateRepair
+            .Where(manifest => addedAppIds.Contains(manifest.AppId)
+                               && manifest.NeedsStateRepair
                                && (string.IsNullOrWhiteSpace(onlyAppId)
                                    || string.Equals(manifest.AppId, onlyAppId, StringComparison.Ordinal)))
             .ToList();
 
         if (residues.Count == 0 && repairCandidates.Count == 0)
         {
+            var targetName = string.IsNullOrWhiteSpace(onlyAppId)
+                ? null
+                : _manifests.FirstOrDefault(manifest => manifest.AppId == onlyAppId)?.Name;
             ShowInfo("没有下载残留",
                 string.IsNullOrWhiteSpace(onlyAppId)
-                    ? "没有发现 steamapps\\downloading 或 steamapps\\temp 中的残留文件，ACF 下载状态也正常。"
-                    : $"AppID {onlyAppId} 没有下载残留，ACF 下载状态也正常。",
+                    ? "已添加到本软件的游戏没有 steamapps\\downloading 或 steamapps\\temp 下载缓存残留，ACF 下载状态也正常。"
+                    : $"{(string.IsNullOrWhiteSpace(targetName) ? $"AppID {onlyAppId}" : $"{targetName}（{onlyAppId}）")} 没有下载缓存残留，ACF 下载状态也正常。",
                 InfoBarSeverity.Informational);
             return;
         }
@@ -986,7 +985,32 @@ public sealed partial class LibraryPage : Page
         var errors = _rows.Count(row => row.State == BuildIdState.Error);
         SummaryText.Text = $"共 {_rows.Count} 个配置 · {updates} 个待更新" + (errors > 0 ? $" · {errors} 个失败" : "");
         if (!_busy) UpdateAllButton.IsEnabled = updates > 0;
-        CleanupButton.Content = _residues.Count > 0 ? $"清理下载残留（{_residues.Count}）" : "清理下载残留";
+        var gamesWithResidue = _residues
+            .Where(residue => !string.IsNullOrWhiteSpace(residue.AppId))
+            .Select(residue => residue.AppId)
+            .Distinct(StringComparer.Ordinal)
+            .Count();
+        CleanupButton.Content = gamesWithResidue > 0
+            ? $"清理下载缓存（{gamesWithResidue} 个游戏）"
+            : "清理下载缓存";
+    }
+
+    /// <summary>Manifests that are currently part of the software list (respecting the ShowAll filter).</summary>
+    private List<AcfManifest> AddedManifests() =>
+        _manifests.Where(manifest => _settings.ShowAllSteamGames || manifest.LooksLikePlaceholder).ToList();
+
+    private (Dictionary<string, string> Names, HashSet<string> AppIds) AddedGameLookup()
+    {
+        var added = AddedManifests();
+        var names = added
+            .Where(manifest => !string.IsNullOrWhiteSpace(manifest.Name))
+            .GroupBy(manifest => manifest.AppId, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.First().Name, StringComparer.Ordinal);
+        var appIds = added
+            .Select(manifest => manifest.AppId)
+            .Where(appId => !string.IsNullOrWhiteSpace(appId))
+            .ToHashSet(StringComparer.Ordinal);
+        return (names, appIds);
     }
 
     private void ShowInfo(string title, string message, InfoBarSeverity severity)

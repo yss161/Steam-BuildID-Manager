@@ -1289,6 +1289,19 @@ try
         && !r.Path.Contains("downloading2", StringComparison.OrdinalIgnoreCase)),
         "residue scan ignores common and look-alike folders");
 
+    var addedOnlyScan = cleanupService.Scan(new[] { cleanupLibrary },
+        new Dictionary<string, string> { ["100"] = "Test Game" },
+        new HashSet<string>(StringComparer.Ordinal) { "100" });
+    Check(addedOnlyScan.Residues.Count == 1
+        && addedOnlyScan.Residues[0].Kind == "downloading"
+        && addedOnlyScan.Residues[0].AppId == "100"
+        && addedOnlyScan.Residues[0].GameName == "Test Game",
+        "residue scan limited to added games keeps only their AppID folders");
+    var emptyScopeScan = cleanupService.Scan(new[] { cleanupLibrary }, null,
+        new HashSet<string>(StringComparer.Ordinal));
+    Check(emptyScopeScan.Residues.Count == 0,
+        "residue scan limited to added games skips loose files, unattributed temp entries and other games");
+
     var badPath = new DownloadResidue(cleanupLibrary, "downloading",
         "100", Path.Combine(cleanupApps, "common", "100"), 99, 1, DateTimeOffset.UtcNow);
     var sneakyPath = new DownloadResidue(cleanupLibrary, "downloading",

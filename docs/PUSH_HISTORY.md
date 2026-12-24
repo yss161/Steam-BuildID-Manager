@@ -1,5 +1,13 @@
 # 推送记录
 
+## 2026-12-24 08:22:06 +08:00
+
+1. 推送人员：圆鲨鲨
+2. 目标分支：main
+3. 实现内容：版本升级到 1.10.1；下载缓存清理范围限定为已添加到本软件的游戏，`SteamDownloadCleanupService.Scan` 支持按 AppID 集合过滤，仅保留列表配置（默认占位配置，开启「显示全部 Steam 游戏」时含全部可见配置）对应的 `steamapps\downloading\<AppID>` 与 `steamapps\temp\<AppID>`，其他 Steam 游戏缓存及无法归属 AppID 的散落文件不再列出或删除；列表页按钮改为「清理下载缓存」并按有残留的游戏数显示计数，弹窗标题、空状态与说明文案同步更新。
+4. 验证结果：205 项核心回归测试通过（新增 2 项过滤测试）；App WinUI 3 x64 构建 0 警告 0 错误；本次先推送到 fork 仓库由 GitHub Actions 生成便携版与安装包产物用于测试。
+5. 说明：推送前已合并最新 `origin/main`（无新增提交，快进无差异）；行内「清理」仍只针对该游戏并支持同时复位其 ACF 下载状态；本机构建缓存已清理，仅保留 `.dotnet` 与源码。
+
 ## 2026-12-23 15:57:50 +08:00
 
 1. 推送人员：圆鲨鲨
@@ -31,11 +39,3 @@
 3. 实现内容：版本升级到 1.9.1；新增 `installer/sign.ps1` 代码签名管线（支持 PFX/Base64 PFX/证书指纹，SHA256 + RFC3161 时间戳，签名后校验，自动跳过已签名的 `steamcmd.exe`）；CI 增加可选签名步骤，由 `SIGNING_*` 密钥控制，未配置时不影响构建；README 新增「SmartScreen 提示说明」，如实说明提示成因、处理方式与 SignPath/EV/OV 方案差异。
 4. 验证结果：156 项核心回归测试通过；签名脚本三条路径已实测——无证书时告警并正常退出、已签名文件正确跳过、配置证书但缺少 signtool 时明确报错而非静默产出未签名包；本机未安装 Windows SDK 的 signtool，实际签名动作由 CI 在 windows-latest 上覆盖。
 5. 说明：SmartScreen 提示出现在安装包启动之前，程序内部无法消除，只有代码签名有效；本版本不改变程序功能。
-
-## 2026-11-03 21:45:00 +08:00
-
-1. 推送人员：圆鲨鲨
-2. 目标分支：main
-3. 实现内容：版本升级到 1.9.0；安装器改为与原项目一致的用户级安装（`PrivilegesRequired=lowest`、装到 `%LocalAppData%\Programs`、免 UAC），修复双击安装包报“临时目录没有写入权限”（全机安装时 `{tmp}` 指向 `C:\Windows\Temp`）；新增 `InitializeSetup` 临时目录预检并给出可操作提示；向导改为 Windows 11 现代风格 + 简体中文；新增 `AppMutex`、自动关闭旧版本、过期 WinUI 语言目录清理；CI 冒烟测试改为断言 HKCU 用户级卸载项。
-4. 验证结果：156 项核心回归测试通过；ISCC 编译成功且 `publish\steamcmd\steamcmd.exe` 已打入安装包；本地沙箱无法运行安装器（Setup 初始化即被环境限制，与代码无关），安装/卸载行为改由 CI 静默安装冒烟测试验证，覆盖 exe、PRI、SteamCMD payload 与 HKCU 注册项。
-5. 说明：用户级安装后 `{app}` 位于用户可写范围，但内置 SteamCMD 仍按原设计复制到 `%LocalAppData%\SteamBuildIDManager\steamcmd` 运行；本机 nuget.org 被拦截，本地用华为云镜像还原，CI 走官方源。

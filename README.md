@@ -27,7 +27,7 @@
 15. **安全保护**：默认只列出 `SizeOnDisk = 0` 的占位配置；扫描时记录 ACF 的 SHA-256，写入 / 删除 / 状态复位前校验 BuildID 与内容哈希，检测到已被其他程序修改时拒绝覆盖；真实安装的配置不会被添加流程或删除操作破坏性处理。
 16. **删除配置与打开位置**：每行提供「打开位置」在资源管理器中选中对应 ACF；「删除」弹窗可选择是否备份、是否同时删除 0 字节占位文件与空目录；真实安装游戏只删 ACF、不碰游戏文件。
 17. **重启 Steam 生效**：写入后默认自动重启 Steam（可在列表页或设置页关闭）。Steam 正在运行时，更新 / 重建 / 添加 / 删除 / 清理会先优雅退出 Steam（`-shutdown` 并等待进程消失，超时不强杀），写入完成后再自动启动；未自动重启时提示条提供「立即重启 Steam」按钮。设置页另有「立即重启 Steam」「退出 Steam」「刷新状态」。
-18. **下载残留清理**：扫描 `steamapps\downloading` 与 `steamapps\temp` 中残留的下载文件，弹窗列出大小与时间并可勾选清理，行内「清理」按钮在有残留或 ACF 下载状态异常时出现；可选同时复位对应 ACF 的下载状态（保留 BuildID、清零下载计数、StateFlags 归 4，先备份）。只清理白名单目录，绝不触碰 `common`。
+18. **下载缓存清理（仅已添加游戏）**：只扫描已添加到本软件的游戏在 `steamapps\downloading` 与 `steamapps\temp` 中按 AppID 对应的下载缓存，其他 Steam 游戏及无法归属 AppID 的散落文件不会列出或删除。弹窗列出游戏、类型、路径、大小与时间并可勾选清理，行内「清理」按钮在有缓存或 ACF 下载状态异常时出现；可选同时复位对应 ACF 的下载状态（保留 BuildID、清零下载计数、StateFlags 归 4，先备份）。只清理白名单目录，绝不触碰 `common`。
 
 ## 界面与使用流程
 
@@ -38,7 +38,7 @@
 5. 添加游戏时点击「添加游戏」：在搜索框输入游戏名、AppID 或商店链接；游戏名会列出商店候选，点选后自动填入信息；也可以直接填 AppID 后点击「获取 Steam 信息」。核对后保存，生成的启动命令会自动复制到剪贴板，请粘贴到 Steam 库 → 游戏属性 → 启动选项。
 6. 也可以点「获取游戏信息」，输入 AppID 后点「获取信息」查看元数据；确认无误后点「创建为新配置」即可直接生成 ACF。只配置了一个 Steam 库时直接写入，多个库时会弹出已预填好的确认框。
 7. 删除配置：点击行内「删除」，在弹窗中决定是否备份原 ACF；占位配置可同时删除 0 字节占位文件与空目录，真实安装的游戏只删 ACF。点击「打开位置」可在资源管理器中定位 ACF 文件。
-8. 清理下载残留：点击工具栏「清理下载残留」或行内「清理」，勾选要删除的 `downloading` / `temp` 残留，可同时复位 ACF 中异常的下载状态；清理结果与失败项会显示在提示条与日志中。
+8. 清理下载缓存：点击工具栏「清理下载缓存」或行内「清理」，只列出已添加游戏对应的 `downloading` / `temp` 缓存，勾选要删除的项目，可同时复位 ACF 中异常的下载状态；清理结果与失败项会显示在提示条与日志中。
 
 > 修改配置后必须完全重启 Steam 才能生效；Steam 运行期间可能把内存中的旧配置写回 ACF，因此本工具会在写入前退出 Steam、写入后自动重启。
 
@@ -63,21 +63,21 @@ BuildIdUpdateService ──► api.steamcmd.net/v1/info/<AppID> ──► public
 
 仓库自带 [GitHub Actions 工作流](.github/workflows/build.yml)：
 
-1. 每次推送或提交 Pull Request 时，自动运行 203 项核心回归测试。
+1. 每次推送或提交 Pull Request 时，自动运行 205 项核心回归测试。
 2. 测试通过后，在 `windows-latest` 上以 `win-x64` 自包含方式发布 WinUI 3 应用。
 3. 用 Inno Setup 生成请求管理员权限的全机安装包，并在 CI 中执行静默安装、payload/注册表检查和静默卸载冒烟测试。
-4. 便携版 `Steam-BuildID-Manager-win-x64.zip` 和安装版 `Steam-BuildID-Manager-Setup-1.10.0.exe` 都会上传到 Actions Artifacts。
+4. 便携版 `Steam-BuildID-Manager-win-x64.zip` 和安装版 `Steam-BuildID-Manager-Setup-1.10.1.exe` 都会上传到 Actions Artifacts。
 5. 推送 `v*` 标签时，两个产物会自动附加到 GitHub Release。
 
 下载方式：
 
-3. **安装版**：从 [Releases](https://github.com/yss161/Steam-BuildID-Manager/releases) 下载 `Steam-BuildID-Manager-Setup-1.10.0.exe`。
+3. **安装版**：从 [Releases](https://github.com/yss161/Steam-BuildID-Manager/releases) 下载 `Steam-BuildID-Manager-Setup-1.10.1.exe`。
 4. **便携版**：从 Releases 下载 `Steam-BuildID-Manager-win-x64.zip`，解压后直接运行。
 5. **最新构建**：打开 [Actions](https://github.com/yss161/Steam-BuildID-Manager/actions/workflows/build.yml)，选择最近一次成功的 `build`，在页面底部下载安装版或便携版。
 
 ## 安装版
 
-1. 双击 `Steam-BuildID-Manager-Setup-1.10.0.exe`，安装程序会**立即申请管理员权限**，在 UAC 提示中选择“是”即可。
+1. 双击 `Steam-BuildID-Manager-Setup-1.10.1.exe`，安装程序会**立即申请管理员权限**，在 UAC 提示中选择“是”即可。
 2. 默认安装到 `C:\Program Files\SteamBuildIDManager`；开始菜单快捷方式对所有用户可见，桌面快捷方式默认不勾选。
 3. 安装程序会检测并关闭正在运行的旧版本，安装完成后可直接启动。
 4. 卸载同样需要管理员权限，入口在 Windows“设置 → 应用 → 已安装的应用”，不会删除用户设置和 ACF 备份。
@@ -119,7 +119,7 @@ installer/                      Inno Setup 安装包脚本与简体中文语言�
 .github/workflows/build.yml     GitHub Actions 云编译（测试、便携版、安装版、Release）
 ```
 
-核心测试覆盖：ACF 解析与字段保留、BuildID 数值比较、缺失 BuildID 插入、备份保留策略、扫描与批量更新、陈旧扫描拒绝与内容哈希校验、Steam 退出/重启顺序与超时、删除配置与可选备份、占位文件安全清理、下载残留扫描/白名单路径/状态复位、AppID 与链接解析、商店搜索解析/缓存/错误、Steam 信息解析、Steam 本地账号 VDF 解析、SteamID32 换算、主题规范化、背景不透明度范围、主 Depot 选取、占位文件名推断、日志缓冲、库路径解析、配置生成、设置读写和 HTTP 取消。
+核心测试覆盖：ACF 解析与字段保留、BuildID 数值比较、缺失 BuildID 插入、备份保留策略、扫描与批量更新、陈旧扫描拒绝与内容哈希校验、Steam 退出/重启顺序与超时、删除配置与可选备份、占位文件安全清理、下载残留扫描与仅限已添加游戏的过滤/白名单路径/状态复位、AppID 与链接解析、商店搜索解析/缓存/错误、Steam 信息解析、Steam 本地账号 VDF 解析、SteamID32 换算、主题规范化、背景不透明度范围、主 Depot 选取、占位文件名推断、日志缓冲、库路径解析、配置生成、设置读写和 HTTP 取消。
 
 ## 数据来源与版本校验
 
